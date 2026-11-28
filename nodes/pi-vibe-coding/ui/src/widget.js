@@ -15,8 +15,8 @@
  *  - 运行时信息：git 分支 / pi 会话 ID（一键复制终端恢复命令），有数据才显示
  *  - 工具统计：skills / MCP 工具 / 内置工具 三组徽章（名称×次数）
  *  - 迷你聊天预览：微缩气泡显示最近 4 条消息 + 思考中实时指示，点击打开详情弹窗
- *  - 详情弹窗：结论（末条助手回复，Markdown 渲染）+ 技能与工具统计区 +
- *    完整对话气泡（Markdown 完整渲染：marked GFM + DOMPurify 防 XSS，链接新窗口）
+ *  - 结论区：pi 的最终结论直接渲染在卡片上（Markdown，有结论才出现）
+ *  - 详情弹窗：技能与工具统计区 + 完整对话气泡（Markdown 完整渲染：marked GFM + DOMPurify 防 XSS）
  *  - 纯执行模式：无任何输入交互（不能发消息/提问/完成/中止），pi 回合结束自动置成功
  *
  * 数据通道：节点运行期间，入口脚本在本机起只读 HTTP 桥并在执行日志打印
@@ -380,6 +380,20 @@ export default function mount(el, props) {
   mini.append(miniMsgs, miniHint)
   mini.onclick = () => openModal()
 
+  // 结论区（卡片直显，有结论才出现）
+  const conclBox = document.createElement('div')
+  conclBox.style.cssText = [
+    'background:rgba(52,211,153,0.07)', 'border:1px solid rgba(52,211,153,0.25)',
+    'border-radius:8px', 'padding:5px 8px', 'display:none', 'flex-direction:column', 'gap:2px',
+    'max-height:110px', 'overflow-y:auto', 'flex-shrink:0',
+  ].join(';')
+  const conclTag = document.createElement('div')
+  conclTag.style.cssText = 'color:rgba(52,211,153,0.85);font-size:9px;flex-shrink:0'
+  conclTag.textContent = '📋 结论'
+  const conclBody = document.createElement('div')
+  conclBody.style.cssText = 'font-size:10px;line-height:1.5'
+  conclBox.append(conclTag, conclBody)
+
   // 技能与 MCP 工具徽章行（有数据才显示）
   const chipsLine = document.createElement('div')
   chipsLine.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px'
@@ -387,7 +401,7 @@ export default function mount(el, props) {
   const statsLine = document.createElement('div')
   statsLine.style.cssText = 'color:rgba(255,255,255,0.3);font-size:10px'
 
-  el.append(header, paramsBox, infoBox, mini, chipsLine, statsLine)
+  el.append(header, paramsBox, infoBox, mini, conclBox, chipsLine, statsLine)
 
   /* ---------------- 数据源 ---------------- */
 
@@ -548,6 +562,7 @@ export default function mount(el, props) {
     copyBtn.style.display = cmd ? '' : 'none'
 
     renderMini()
+    renderConclusion()
     renderChips()
 
     statsLine.textContent = `${i.total} 条消息 · ${i.toolCalls} 次工具调用${i.turns ? ` · ${i.turns} 轮` : ''}`
@@ -597,6 +612,14 @@ export default function mount(el, props) {
         container.append(chip(`🛠 ${name}${n > 1 ? ` ×${n}` : ''}`, 'rgba(255,255,255,0.08)', '内置工具'))
       }
     }
+  }
+
+  function renderConclusion() {
+    const text = conclusionText()
+    conclBox.style.display = text ? 'flex' : 'none'
+    if (!text) return
+    conclBody.textContent = ''
+    conclBody.append(renderMarkdown(text))
   }
 
   function renderChips() {
@@ -735,43 +758,28 @@ export default function mount(el, props) {
     if (bridge) startPolling()
   }
 
-  // 结论区 + 技能与工具统计区（每次轮询重渲）
+  // 技能与工具统计区（每次轮询重渲；结论只在卡片上展示，不进弹窗）
   function renderModalMeta() {
     if (!modalMetaEl) return
     modalMetaEl.textContent = ''
 
     const ts = toolStats()
     const nStats = Object.keys(ts.skills || {}).length + Object.keys(ts.mcp || {}).length + Object.keys(ts.builtin || {}).length
-    const concl = conclusionText()
-    if (!concl && !nStats) {
+    if (!nStats) {
       modalMetaEl.style.display = 'none'
       return
     }
     modalMetaEl.style.display = ''
 
-    if (concl) {
-      const sec = document.createElement('div')
-      const tag = document.createElement('div')
-      tag.style.cssText = 'color:rgba(52,211,153,0.85);font-size:10px;margin-bottom:3px'
-      tag.textContent = '📋 结论'
-      const body = document.createElement('div')
-      body.style.cssText = 'font-size:12px;line-height:1.6'
-      body.append(renderMarkdown(concl))
-      sec.append(tag, body)
-      modalMetaEl.append(sec)
-    }
-
-    if (nStats) {
-      const sec = document.createElement('div')
-      const tag = document.createElement('div')
-      tag.style.cssText = 'color:rgba(165,180,252,0.85);font-size:10px;margin-bottom:3px'
-      tag.textContent = `🧰 技能与工具（共 ${ts.total || 0} 次调用）`
-      const row = document.createElement('div')
-      row.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px'
-      fillChips(row, ts)
-      sec.append(tag, row)
-      modalMetaEl.append(sec)
-    }
+    const sec = document.createElement('div')
+    const tag = document.createElement('div')
+    tag.style.cssText = 'color:rgba(165,180,252,0.85);font-size:10px;margin-bottom:3px'
+    tag.textContent = `🧰 技能与工具（共 ${ts.total || 0} 次调用）`
+    const row = document.createElement('div')
+    row.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px'
+    fillChips(row, ts)
+    sec.append(tag, row)
+    modalMetaEl.append(sec)
   }
 
   function btnStyle(bg) {
