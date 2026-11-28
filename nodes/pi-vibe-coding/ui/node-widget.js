@@ -178,7 +178,9 @@ export default function mount(el, props) {
     'color: rgba(255,255,255,0.85)',
     'overflow: hidden',
     'box-sizing: border-box',
+    // 高度跟随外壳：固定高度模式（ui.height>0）填满；自适应模式（ui.height=0）由内容撑开
     'height: 100%',
+    'min-height: 0',
     'display: flex',
     'flex-direction: column',
     'gap: 4px',
@@ -466,12 +468,12 @@ export default function mount(el, props) {
   mini.append(miniMsgs, miniHint)
   mini.onclick = () => openModal()
 
-  // 结论区（卡片直显，有结论才出现）
+  // 结论区（卡片最顶部直显，有结论才出现；高度不限，节点高度自适应）
   const conclBox = document.createElement('div')
   conclBox.style.cssText = [
     'background:rgba(52,211,153,0.07)', 'border:1px solid rgba(52,211,153,0.25)',
     'border-radius:8px', 'padding:5px 8px', 'display:none', 'flex-direction:column', 'gap:2px',
-    'max-height:110px', 'overflow-y:auto', 'flex-shrink:0',
+    'flex-shrink:0',
   ].join(';')
   const conclTag = document.createElement('div')
   conclTag.style.cssText = 'color:rgba(52,211,153,0.85);font-size:9px;flex-shrink:0'
@@ -487,7 +489,7 @@ export default function mount(el, props) {
   const statsLine = document.createElement('div')
   statsLine.style.cssText = 'color:rgba(255,255,255,0.3);font-size:10px'
 
-  el.append(header, paramsBox, infoBox, mini, conclBox, chipsLine, statsLine)
+  el.append(header, conclBox, paramsBox, infoBox, mini, chipsLine, statsLine)
 
   /* ---------------- 数据源 ---------------- */
 

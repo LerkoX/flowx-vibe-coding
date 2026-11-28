@@ -126,7 +126,7 @@
   "ui": {
     "entry": "ui/node-widget.js",
     "width": 340,
-    "height": 460,
+    "height": 0,
     "collapsed": false,
     "apiVersion": 1
   },
