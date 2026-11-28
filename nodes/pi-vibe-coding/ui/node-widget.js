@@ -93,24 +93,23 @@ const module = { exports: {} }; const exports = module.exports;
  * 后的单文件 ui/node-widget.js；改完本文件执行 `python3 ui/build.py` 重新构建。
  *
  * 功能：
- *  - 红绿灯状态灯：红=failed / 黄=running（等待用户确认时闪烁）/ 绿=success，未点亮为灰
+ *  - 红绿灯状态灯：红=failed / 黄=running / 绿=success，未点亮为灰
  *  - 参数区：工作目录 / 模型（单行输入）；任务参数为 Markdown 渲染预览，点击弹出编辑框
  *    （弹窗内编辑原始绑定串/文本，保存写回 config.params）。带来源标注（⚡ 流水线参数
  *    显示真实值）。Studio 编辑态（含运行中）均可编辑——运行中修改写回流水线模板，
  *    仅影响下次运行；回放态（查看历史执行）onParamsChange 缺省 → 只读
  *  - 运行时信息：git 分支 / pi 会话 ID（一键复制终端恢复命令），有数据才显示
- *  - 迷你聊天预览：微缩气泡显示最近 4 条消息 + 提问/思考实时指示，点击打开对话弹窗
- *  - 聊天弹窗：完整对话气泡，Markdown 完整渲染（marked GFM：标题/列表/表格/任务列表/
- *    删除线/代码块/引用/链接/图片等，DOMPurify 防 XSS，链接新窗口）+ 输入交互
- *    （running 时可用），「完成任务」「中止」
- *  - auto_finish 模式：pi 回合结束自动置成功；pi 调 ask_user 工具提问时
- *    弹出提问卡片等待回答（选项按钮/自由输入），回答后 pi 继续
+ *  - 工具统计：skills / MCP 工具 / 内置工具 三组徽章（名称×次数）
+ *  - 迷你聊天预览：微缩气泡显示最近 4 条消息 + 思考中实时指示，点击打开详情弹窗
+ *  - 详情弹窗：结论（末条助手回复，Markdown 渲染）+ 技能与工具统计区 +
+ *    完整对话气泡（Markdown 完整渲染：marked GFM + DOMPurify 防 XSS，链接新窗口）
+ *  - 纯执行模式：无任何输入交互（不能发消息/提问/完成/中止），pi 回合结束自动置成功
  *
- * 交互通道：节点运行期间，入口脚本在本机起 HTTP 桥并在执行日志打印
+ * 数据通道：节点运行期间，入口脚本在本机起只读 HTTP 桥并在执行日志打印
  *   VIBE_BRIDGE url=http://127.0.0.1:<port> token=<token>
  * 本组件通过 Studio 执行日志 API（同源 cookie 认证）解析该行获得桥地址，
- * 之后直接轮询桥接口 /state 并 POST /prompt|finish|abort。
- * 节点非 running 时降级为只读模式（数据源为 outputs.transcript）。
+ * 之后轮询桥接口 GET /state（transcript / tool_stats / conclusion）。
+ * 节点非 running 时降级为只读模式（数据源为 outputs.transcript / outputs.tool_stats）。
  */
 
 const STATUS_META = {
@@ -161,12 +160,10 @@ export default function mount(el, props) {
   let modalEl = null
   let taskModalEl = null
   let msgListEl = null
-  let composerEl = null
+  let modalMetaEl = null
   let pollTimer = null
   let discoverTimer = null
   let destroyed = false
-  let composerInteractive = null  // 上次渲染的交互态，未变化则不重建输入区
-  let draft = ''                  // 输入框草稿，轮询重渲染时保留
 
   /* ---------------- 卡片 DOM ---------------- */
 
@@ -469,10 +466,14 @@ export default function mount(el, props) {
   mini.append(miniMsgs, miniHint)
   mini.onclick = () => openModal()
 
+  // 技能与 MCP 工具徽章行（有数据才显示）
+  const chipsLine = document.createElement('div')
+  chipsLine.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px'
+
   const statsLine = document.createElement('div')
   statsLine.style.cssText = 'color:rgba(255,255,255,0.3);font-size:10px'
 
-  el.append(header, paramsBox, infoBox, mini, statsLine)
+  el.append(header, paramsBox, infoBox, mini, chipsLine, statsLine)
 
   /* ---------------- 数据源 ---------------- */
 
@@ -587,9 +588,10 @@ export default function mount(el, props) {
         liveMessages = liveMessages.filter((m) => m.i >= s.dropped)
       }
       render()
+      renderModalMeta()
       renderModalMessages()
       // 节点结束后桥会退出；停止轮询由 status 变化驱动
-      if (s.finished || s.aborted || s.error) {
+      if (s.finished || s.error) {
         setTimeout(() => { /* 等 props 状态翻转后自然停止 */ }, 0)
       }
     } catch {
@@ -606,8 +608,7 @@ export default function mount(el, props) {
 
   function render() {
     const meta = STATUS_META[cur.status] || STATUS_META.idle
-    // 红绿灯：failed→红 / running→黄（等待用户确认时闪烁）/ success→绿 / 其余全灰
-    const waiting = cur.status === 'running' && !!(live && (live.pending_question || live.waiting_answer))
+    // 红绿灯：failed→红 / running→黄 / success→绿 / 其余全灰
     const lit = cur.status === 'failed' ? 'red'
       : cur.status === 'running' ? 'yellow'
       : cur.status === 'success' ? 'green' : null
@@ -615,7 +616,7 @@ export default function mount(el, props) {
       const on = l.key === lit
       l.style.background = on ? l.color : LIGHT_OFF
       l.style.boxShadow = on ? `0 0 6px ${l.color}` : 'none'
-      l.style.animation = on && l.key === 'yellow' && waiting ? 'vibe-blink 1s ease-in-out infinite' : ''
+      l.style.animation = ''
     }
     statusLabel.textContent = meta.label
 
@@ -633,8 +634,65 @@ export default function mount(el, props) {
     copyBtn.style.display = cmd ? '' : 'none'
 
     renderMini()
+    renderChips()
 
     statsLine.textContent = `${i.total} 条消息 · ${i.toolCalls} 次工具调用${i.turns ? ` · ${i.turns} 轮` : ''}`
+  }
+
+  /* ---------------- 技能与工具统计徽章 ---------------- */
+
+  function toolStats() {
+    if (live && live.tool_stats) return live.tool_stats
+    try {
+      return JSON.parse((cur.outputs && cur.outputs.tool_stats) || '{}')
+    } catch {
+      return {}
+    }
+  }
+
+  function conclusionText() {
+    if (live && live.conclusion) return live.conclusion
+    const o = cur.outputs || {}
+    return o.conclusion || o.summary || ''
+  }
+
+  function chip(text, color, title) {
+    const c = document.createElement('span')
+    c.style.cssText = [
+      `background:${color}`, 'border-radius:5px', 'padding:1px 6px', 'font-size:9px',
+      'color:rgba(255,255,255,0.85)', 'white-space:nowrap', 'flex-shrink:0',
+    ].join(';')
+    c.textContent = text
+    if (title) c.title = title
+    return c
+  }
+
+  // 把统计组填进容器：skills 🎓 / mcp 🔌 / builtin 🛠（showBuiltin=false 时内置只出计数行）
+  function fillChips(container, ts, { showBuiltin = true } = {}) {
+    const skills = ts.skills || {}
+    const mcp = ts.mcp || {}
+    const builtin = ts.builtin || {}
+    for (const [name, n] of Object.entries(skills)) {
+      container.append(chip(`🎓 ${name}${n > 1 ? ` ×${n}` : ''}`, 'rgba(168,85,247,0.3)', 'Skill'))
+    }
+    for (const [name, n] of Object.entries(mcp)) {
+      container.append(chip(`🔌 ${name}${n > 1 ? ` ×${n}` : ''}`, 'rgba(34,211,238,0.25)', 'MCP/扩展工具'))
+    }
+    if (showBuiltin) {
+      for (const [name, n] of Object.entries(builtin)) {
+        container.append(chip(`🛠 ${name}${n > 1 ? ` ×${n}` : ''}`, 'rgba(255,255,255,0.08)', '内置工具'))
+      }
+    }
+  }
+
+  function renderChips() {
+    if (!chipsLine) return
+    chipsLine.textContent = ''
+    const ts = toolStats()
+    const has = Object.keys(ts.skills || {}).length + Object.keys(ts.mcp || {}).length
+    chipsLine.style.display = has ? '' : 'none'
+    if (!has) return
+    fillChips(chipsLine, ts, { showBuiltin: false })
   }
 
   /* ---------------- 迷你聊天预览（最近 4 条，微缩气泡） ---------------- */
@@ -678,27 +736,12 @@ export default function mount(el, props) {
       // 其余 role（system 等）在预览中忽略
     }
 
-    // 实时指示：提问卡片 / 思考中 / 等待回答
-    const pq = live && live.pending_question
-    if (pq) {
-      const card = document.createElement('div')
-      card.style.cssText = [
-        'background:rgba(37,99,235,0.18)', 'border:1px solid rgba(96,165,250,0.45)',
-        'border-radius:8px', 'padding:4px 8px', 'font-size:10px', 'line-height:1.45',
-        'display:-webkit-box', '-webkit-line-clamp:2', '-webkit-box-orient:vertical', 'overflow:hidden',
-      ].join(';')
-      card.textContent = (pq.kind === 'confirm' ? '🔔 请求确认：' : '🔔 提问：') + (pq.question || '')
-      miniMsgs.append(card)
-    } else if (live && live.busy) {
+    // 实时指示：思考中
+    if (live && live.busy) {
       const b = document.createElement('div')
       b.style.cssText = 'color:rgba(250,204,21,0.7);font-size:9px;padding-left:2px'
       b.textContent = '⏳ pi 正在思考 / 执行…'
       miniMsgs.append(b)
-    } else if (live && live.waiting_answer) {
-      const w = document.createElement('div')
-      w.style.cssText = 'color:rgba(52,211,153,0.8);font-size:9px;padding-left:2px'
-      w.textContent = '❓ pi 向你提问，点击打开对话窗口回答…'
-      miniMsgs.append(w)
     }
   }
 
@@ -733,7 +776,7 @@ export default function mount(el, props) {
     const m = STATUS_META[cur.status] || STATUS_META.idle
     headDot.style.cssText = `width:9px;height:9px;border-radius:50%;background:${m.color}`
     const headTitle = document.createElement('strong')
-    headTitle.textContent = 'Vibe Coding 会话'
+    headTitle.textContent = 'Vibe Coding 执行详情'
     headTitle.style.fontSize = '13px'
     const headInfo = document.createElement('span')
     headInfo.style.cssText = 'color:rgba(255,255,255,0.4);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1'
@@ -756,27 +799,65 @@ export default function mount(el, props) {
     closeBtn.onclick = closeModal
     head.append(headDot, headTitle, headInfo, copyBtn2, closeBtn)
 
+    // 结论 + 技能与工具统计面板
+    modalMetaEl = document.createElement('div')
+    modalMetaEl.style.cssText = [
+      'border-bottom:1px solid rgba(255,255,255,0.08)', 'padding:10px 14px',
+      'display:flex', 'flex-direction:column', 'gap:8px', 'flex-shrink:0',
+      'max-height:220px', 'overflow-y:auto',
+    ].join(';')
+
     // 消息列表
     msgListEl = document.createElement('div')
     msgListEl.style.cssText = 'flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:8px'
 
-    // 输入区
-    composerEl = document.createElement('div')
-    composerEl.style.cssText = [
-      'border-top:1px solid rgba(255,255,255,0.08)', 'padding:10px 14px',
-      'display:flex', 'flex-direction:column', 'gap:8px', 'flex-shrink:0',
-    ].join(';')
-
-    dialog.append(head, msgListEl, composerEl)
+    dialog.append(head, modalMetaEl, msgListEl)
     overlay.append(dialog)
     document.body.append(overlay)
     modalEl = overlay
 
-    // 弹窗重开：composerEl 是新 DOM，必须重置缓存强制重建输入区
-    composerInteractive = null
-    renderComposer()
+    renderModalMeta()
     renderModalMessages()
     if (bridge) startPolling()
+  }
+
+  // 结论区 + 技能与工具统计区（每次轮询重渲）
+  function renderModalMeta() {
+    if (!modalMetaEl) return
+    modalMetaEl.textContent = ''
+
+    const ts = toolStats()
+    const nStats = Object.keys(ts.skills || {}).length + Object.keys(ts.mcp || {}).length + Object.keys(ts.builtin || {}).length
+    const concl = conclusionText()
+    if (!concl && !nStats) {
+      modalMetaEl.style.display = 'none'
+      return
+    }
+    modalMetaEl.style.display = ''
+
+    if (concl) {
+      const sec = document.createElement('div')
+      const tag = document.createElement('div')
+      tag.style.cssText = 'color:rgba(52,211,153,0.85);font-size:10px;margin-bottom:3px'
+      tag.textContent = '📋 结论'
+      const body = document.createElement('div')
+      body.style.cssText = 'font-size:12px;line-height:1.6'
+      body.append(renderMarkdown(concl))
+      sec.append(tag, body)
+      modalMetaEl.append(sec)
+    }
+
+    if (nStats) {
+      const sec = document.createElement('div')
+      const tag = document.createElement('div')
+      tag.style.cssText = 'color:rgba(165,180,252,0.85);font-size:10px;margin-bottom:3px'
+      tag.textContent = `🧰 技能与工具（共 ${ts.total || 0} 次调用）`
+      const row = document.createElement('div')
+      row.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px'
+      fillChips(row, ts)
+      sec.append(tag, row)
+      modalMetaEl.append(sec)
+    }
   }
 
   function btnStyle(bg) {
@@ -787,142 +868,7 @@ export default function mount(el, props) {
   }
 
   function closeModal() {
-    if (modalEl) { modalEl.remove(); modalEl = null; msgListEl = null; composerEl = null }
-  }
-
-  function renderComposer() {
-    if (!composerEl) return
-    const interactive = cur.status === 'running' && bridge && live && !live.finished && !live.aborted && !live.error
-    // 交互态未变化时保持现有 DOM（避免轮询重建输入框导致正在输入的内容被清空）；
-    // 提问/等待回答态变化时重建以更新提示（草稿由 draft 保留）
-    const pq = interactive && live.pending_question
-    const key = interactive ? (pq ? 'ask:' + pq.id : (live.waiting_answer ? 'wait' : 'chat')) : 'off'
-    if (key === composerInteractive) return
-    composerInteractive = key
-    composerEl.textContent = ''
-
-    if (!interactive) {
-      const note = document.createElement('div')
-      note.style.cssText = 'color:rgba(255,255,255,0.35);font-size:11px;width:100%;text-align:center'
-      note.textContent = cur.status === 'running'
-        ? '等待交互桥连接…'
-        : '会话已结束，只读回放。重跑节点可在同一 workdir 续聊。'
-      composerEl.append(note)
-      return
-    }
-
-    const input = document.createElement('textarea')
-    input.placeholder = pq
-      ? '输入你的回答…（Enter 发送，Shift+Enter 换行）'
-      : live && live.waiting_answer
-        ? '❓ pi 向你提问，输入回答…（Enter 发送，Shift+Enter 换行）'
-        : '继续对话…（Enter 发送，Shift+Enter 换行）'
-    input.rows = 2
-    input.value = draft
-    input.oninput = () => { draft = input.value }
-    input.style.cssText = [
-      'flex:1', 'background:rgba(255,255,255,0.06)', 'border:1px solid rgba(255,255,255,0.12)',
-      'border-radius:8px', 'color:rgba(255,255,255,0.9)', 'font-size:12px',
-      'padding:6px 9px', 'resize:none', 'outline:none', 'font-family:inherit',
-    ].join(';')
-
-    const sendBtn = document.createElement('button')
-    sendBtn.textContent = pq ? '回答' : '发送'
-    sendBtn.style.cssText = btnStyle('#2563eb')
-    const doSend = async () => {
-      const text = input.value.trim()
-      if (!text) return
-      input.value = ''
-      draft = ''
-      try {
-        if (pq) {
-          await fetch(`${bridge.url}/answer`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-Vibe-Token': bridge.token },
-            body: JSON.stringify({ id: pq.id, answer: text }),
-          })
-        } else {
-          await fetch(`${bridge.url}/prompt`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-Vibe-Token': bridge.token },
-            body: JSON.stringify({ message: text }),
-          })
-        }
-        pollState()
-      } catch { /* 下轮渲染提示 */ }
-    }
-    sendBtn.onclick = doSend
-    input.onkeydown = (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); doSend() }
-    }
-
-    // ask_user 提问：渲染选项按钮（confirm 无选项时默认 确认/拒绝）
-    if (pq) {
-      const opts = pq.options && pq.options.length
-        ? pq.options
-        : pq.kind === 'confirm' ? ['确认', '拒绝'] : []
-      if (opts.length) {
-        const optRow = document.createElement('div')
-        optRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;width:100%;margin-bottom:6px'
-        for (const opt of opts) {
-          const b = document.createElement('button')
-          b.textContent = opt
-          b.style.cssText = btnStyle('#1e293b')
-          b.onclick = async () => {
-            // 即时反馈：禁用全部选项并标记已选，避免重复提交/误以为没点上
-            const all = [...optRow.querySelectorAll('button')]
-            for (const ob of all) { ob.disabled = true; ob.style.opacity = '0.55' }
-            b.textContent = `${opt} ✓`
-            b.style.opacity = '1'
-            try {
-              const r = await fetch(`${bridge.url}/answer`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-Vibe-Token': bridge.token },
-                body: JSON.stringify({ id: pq.id, answer: opt }),
-              })
-              if (!r.ok) throw new Error('answer rejected')
-              pollState()
-            } catch {
-              // 提交失败：恢复可点，下轮渲染提示
-              for (const ob of all) { ob.disabled = false; ob.style.opacity = '1' }
-              b.textContent = opt
-            }
-          }
-          optRow.append(b)
-        }
-        composerEl.append(optRow)
-      }
-    }
-
-    const finishBtn = document.createElement('button')
-    finishBtn.textContent = '✅ 完成'
-    finishBtn.title = '结束会话，节点置为成功，流水线继续'
-    finishBtn.style.cssText = btnStyle('#065f46')
-    finishBtn.onclick = async () => {
-      if (!confirm('结束当前 pi 会话并将节点标记为成功？')) return
-      try {
-        await fetch(`${bridge.url}/finish`, { method: 'POST', headers: { 'X-Vibe-Token': bridge.token } })
-      } catch { /* 桥可能已退出 */ }
-      renderComposer()
-    }
-
-    const abortBtn = document.createElement('button')
-    abortBtn.textContent = '⛔ 中止'
-    abortBtn.title = '终止 pi 进程，节点置为失败'
-    abortBtn.style.cssText = btnStyle('#7f1d1d')
-    abortBtn.onclick = async () => {
-      if (!confirm('中止任务？pi 进程将被终止，节点标记为失败。')) return
-      try {
-        await fetch(`${bridge.url}/abort`, { method: 'POST', headers: { 'X-Vibe-Token': bridge.token } })
-      } catch { /* 桥可能已退出 */ }
-      renderComposer()
-    }
-
-    const row = document.createElement('div')
-    row.style.cssText = 'display:flex;gap:8px;align-items:flex-end;width:100%'
-    row.append(input, sendBtn, finishBtn, abortBtn)
-    composerEl.append(row)
-    input.focus()
+    if (modalEl) { modalEl.remove(); modalEl = null; msgListEl = null; modalMetaEl = null }
   }
 
   function bubble(contentEl, align, bg) {
@@ -1033,36 +979,14 @@ export default function mount(el, props) {
       }
     }
 
-    const pqRow = live && live.pending_question
-    if (pqRow) {
-      const card = document.createElement('div')
-      card.style.cssText = [
-        'background:rgba(37,99,235,0.18)', 'border:1px solid rgba(96,165,250,0.45)',
-        'border-radius:10px', 'padding:9px 12px', 'font-size:12px', 'line-height:1.55',
-      ].join(';')
-      const tag = document.createElement('div')
-      tag.style.cssText = 'color:#93c5fd;font-size:10px;margin-bottom:3px'
-      tag.textContent = pqRow.kind === 'confirm' ? '🔔 pi 请求确认' : '🔔 pi 向你提问'
-      const q = document.createElement('div')
-      q.append(renderMarkdown(pqRow.question || ''))
-      card.append(tag, q)
-      msgListEl.append(card)
-    }
-
-    if (live && live.busy && !pqRow) {
+    if (live && live.busy) {
       const busyRow = document.createElement('div')
       busyRow.style.cssText = 'color:rgba(250,204,21,0.7);font-size:11px;padding-left:4px'
       busyRow.textContent = '⏳ pi 正在思考 / 执行…'
       msgListEl.append(busyRow)
-    } else if (live && live.waiting_answer) {
-      const waitRow = document.createElement('div')
-      waitRow.style.cssText = 'color:rgba(52,211,153,0.8);font-size:11px;padding-left:4px'
-      waitRow.textContent = '❓ pi 向你提问，等待你的回答…（回答后回合结束会自动完成）'
-      msgListEl.append(waitRow)
     }
 
     if (nearBottom) msgListEl.scrollTop = msgListEl.scrollHeight
-    renderComposer()
   }
 
   /* ---------------- 主流程 ---------------- */
@@ -1095,6 +1019,7 @@ export default function mount(el, props) {
     update(next) {
       cur = next || {}
       render()
+      renderModalMeta()
       renderModalMessages()
       syncRunState()
     },

@@ -1,44 +1,39 @@
 #!/usr/bin/env python3
-"""pi-vibe-coding 节点入口（仅 local 执行器）。
+"""pi-vibe-coding 节点入口（仅 local 执行器，纯执行模式）。
 
-驱动本机 pi CLI（--mode rpc）执行 vibe coding 任务，同时起一个本地 HTTP 桥，
-向 FlowX Studio 画布组件暴露实时对话状态与交互能力：
+驱动本机 pi CLI（--mode rpc）无人值守执行 vibe coding 任务，同时起一个
+本地只读 HTTP 桥，向 FlowX Studio 画布组件暴露实时状态：
 
-  - 节点运行期间保持 running（黄灯），等待用户在弹窗中交互；
-  - auto_finish=true（默认）：pi 回合完全结束（agent_settled）后自动判定——
-    pi 需要提问/确认时必须调用内置 ask_user 工具（挂起等待弹窗回答）；
-    未调用工具但以 ? / ？ 结尾视为提问（兜底）→ 保持 running 等待弹窗回答；
-    否则自动置成功（绿灯），流水线继续；
-  - auto_finish=false：旧行为，始终等待用户在弹窗点「完成任务」→ 成功；
-  - 用户点「中止」/ pi 崩溃 / 超时（默认 48h）→ 节点失败（红灯）；
+  - 节点 running（黄灯）期间，桥提供 /state 轮询（对话 transcript、
+    工具调用统计、结论）；无任何交互端点（不能发消息/提问/完成/中止）；
+  - pi 回合完全结束（agent_settled）→ 自动置成功（绿灯），流水线继续；
+  - pi 崩溃 / 超时（默认 48h）→ 节点失败（红灯）；
+  - 首个 prompt 自动加无人值守前缀（不要向用户提问，自主决策），
+    且不注入 ask_user 扩展（pi 没有提问工具可用）；
+  - 工具调用统计：tool_execution_end 事件逐条记录并分类——
+    skill（read 调用且路径匹配 */skills/<名>/SKILL.md）、
+    mcp（工具名不在内置集 read/write/edit/bash/grep/find/ls/web_search/web_fetch）、
+    builtin（其余），经 /state.tool_stats 与节点输出 tool_stats 暴露；
   - pi 会话持久化在 <workdir>/.pi-vibe/，按 执行实例 × 节点 隔离：
-    会话目录为 <workdir>/.pi-vibe/sessions/<节点ID>/，仅同一执行内
-    同一节点的重入（execution continue / 重跑）自动 -c 续聊；
-    同一执行/全新执行中的其他节点（即使共用 workdir）一律开新会话。
+    会话目录为 <workdir>/.pi-vibe/sessions/<节点ID>/；同一执行内同一节点
+    重入（execution continue / 重跑）自动 -c 续聊并把 task 作为后续指令
+    再次发送；全新执行一律开新会话。
 
 桥接发现：启动后向 stdout 打印一行
   VIBE_BRIDGE url=http://127.0.0.1:<port> token=<token>
 画布组件通过 Studio 执行日志 API 解析该行获得桥地址。
 
 环境变量（flowx.json env 注入，VIBE_* 优先，兼容 FLOWX_PARAM_*/裸大写）：
-  VIBE_TASK         任务描述（仅首次运行作为首个 prompt）
+  VIBE_TASK         任务描述（每次运行都作为 prompt 发送）
   VIBE_WORKDIR      pi 工作目录（会话状态存于 <workdir>/.pi-vibe/）
   VIBE_MODEL        可选，透传 --model
   VIBE_TIMEOUT      秒，0 表示不限，默认 172800（48 小时）
   VIBE_BRIDGE_PORT  桥接端口，0 表示由内核自动分配空闲端口（默认，避免并行节点端口冲突）
-  VIBE_AUTO_FINISH  true/false，默认 true：pi 回合结束且无提问时自动置成功
 
 运行时注入（flowx 引擎自动提供，无需配置）：
   FLOWX_WORKFLOW_ID  执行实例标识（flowx-studio 中为 exec-<执行ID>），
-                     与 FLOWX_NODE_ID 一起用于会话隔离：与按节点划分的
-                     execution-id 标记比对，一致才续聊；否则开新会话
-  FLOWX_NODE_ID      节点 ID。同一 workdir 被流水线中多个本节点复用时
-                     （如方案确认/联调验收都在项目根目录），按节点 ID 划分
-                     独立会话目录，避免误续聊其他节点的会话
-
-内置 ask_user 工具：通过 -e 向 pi 加载 ask-user 扩展（源码内嵌于本文件，
-运行时写入 <workdir>/.pi-vibe/ask-user-extension.ts），pi 需要用户输入/确认时
-调用该工具，工具经桥挂起等待弹窗回答。
+                     与 FLOWX_NODE_ID 一起用于会话隔离
+  FLOWX_NODE_ID      节点 ID（会话目录划分依据）
 """
 import json
 import os
@@ -56,86 +51,46 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_MSG_CHARS = 5000    # 单条消息最大字符
 MAX_MESSAGES = 1000     # 桥内最多保留条数（环形丢弃最旧）
+MAX_TOOL_LOG = 500      # 工具调用日志最多保留条数
 OUT_MSGS = 100          # 结束后写入 outputs.transcript 的最大条数
 OUT_CHARS = 400_000     # outputs.transcript 最大字符
 
-QUESTION_RE = re.compile(r"[?？]\s*$")  # 末条助手回复以问号结尾 → 视为向用户提问（兜底）
-AUTO_FINISH_EVENT = threading.Event()   # agent_settled 且无提问 → 自动完成节点
+AUTO_FINISH_EVENT = threading.Event()   # agent_settled → 自动完成节点
 
-# pi 扩展源码：注册 ask_user 工具，pi 提问/请求确认时调用，经桥挂起等待用户回答。
-# 运行时写入 <workdir>/.pi-vibe/ask-user-extension.ts 并以 pi -e 加载。
-ASK_USER_EXTENSION = r'''
-import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { StringEnum } from "@earendil-works/pi-ai";
-import { Type } from "typebox";
+# 无人值守前缀：纯执行模式没有用户可交互，明确告知 pi 自主决策
+SOLO_PREFIX = (
+    "【运行环境】你在自动化流水线节点中无人值守运行，没有任何用户可以交互："
+    "请自主完成任务，全程不要向用户提问或请求确认，拿不准时按最合理的方案自行决定并继续；"
+    "任务完成后直接给出结论总结。\n\n"
+)
 
-const BRIDGE_URL = process.env.VIBE_BRIDGE_URL || "";
-const BRIDGE_TOKEN = process.env.VIBE_BRIDGE_TOKEN || "";
-
-const askUserTool = defineTool({
-	name: "ask_user",
-	label: "Ask User",
-	description:
-		"Ask the human user a question or request confirmation. This blocks until the user answers in the pipeline UI. " +
-		"Use this whenever you need information, a decision, or confirmation from the user — never end your reply text with a question expecting the user to respond.",
-	promptSnippet: "Ask the user a blocking question and wait for the answer",
-	promptGuidelines: [
-		"Use ask_user whenever you need input, a decision, or confirmation from the user; never end your reply text with a question expecting the user to answer.",
-		"After the user answers via ask_user, continue the task with the answer; only call ask_user again when genuinely blocked on the user.",
-	],
-	parameters: Type.Object({
-		question: Type.String({ description: "The full question to show the user" }),
-		kind: Type.Optional(
-			StringEnum(["question", "confirm"], { description: "question = free-form answer; confirm = approval/rejection" }),
-		),
-		options: Type.Optional(
-			Type.Array(Type.String(), { description: "Optional choices presented as buttons; the user may still answer freely" }),
-		),
-	}),
-
-	async execute(_toolCallId, params, signal) {
-		if (!BRIDGE_URL || !BRIDGE_TOKEN) {
-			throw new Error("ask_user 不可用：缺少 VIBE_BRIDGE_URL/VIBE_BRIDGE_TOKEN（该工具仅在 FlowX vibe-coding 节点内运行）");
-		}
-		const payload = JSON.stringify({
-			question: params.question,
-			kind: params.kind ?? "question",
-			options: params.options ?? [],
-		});
-		// 桥会长时间挂起 /ask 直到用户回答。undici 默认 headersTimeout(300s) 会断开这类
-		// 长连接（表现为 fetch failed）——属预期，静默重连即可：桥对同一 question 重挂复用
-		// 原问题，用户已提交的答案会被补发，不会因断线丢失。
-		for (;;) {
-			if (signal?.aborted) throw new Error("提问被取消");
-			let resp: Response;
-			try {
-				resp = await fetch(`${BRIDGE_URL}/ask`, {
-					method: "POST",
-					headers: { "Content-Type": "application/json", "X-Vibe-Token": BRIDGE_TOKEN },
-					body: payload,
-					signal,
-				});
-			} catch {
-				if (signal?.aborted) throw new Error("提问被取消");
-				await new Promise((r) => setTimeout(r, 2000));
-				continue;
-			}
-			const data = (await resp.json().catch(() => ({}))) as { answer?: string; aborted?: boolean; error?: string };
-			if (!resp.ok || data.aborted) {
-				throw new Error(data.error || "提问被取消（用户中止或节点结束）");
-			}
-			return {
-				content: [{ type: "text", text: `用户回答：${data.answer}` }],
-				details: { question: params.question, answer: data.answer },
-			};
-		}
-	},
-});
-
-export default function (pi: ExtensionAPI) {
-	pi.registerTool(askUserTool);
+# 内置工具集：不在此列的工具名归为 MCP/扩展工具
+BUILTIN_TOOLS = {
+    "read", "write", "edit", "bash", "grep", "find", "ls",
+    "web_search", "web_fetch", "context_tree_query",
 }
-'''
+# skill 判定：read 工具读取 */skills/<名>/SKILL.md
+SKILL_RE = re.compile(r"/skills/([^/]+)/SKILL\.md")
+
+
+def classify_tool(name, args_json):
+    """工具调用分类：返回 (category, label)。
+
+    category ∈ skill / mcp / builtin；label 为展示用名称
+    （skill 取技能名，其余取工具名）。
+    """
+    if name == "read":
+        try:
+            path = (json.loads(args_json) or {}).get("path", "")
+        except Exception:
+            path = ""
+        m = SKILL_RE.search(path or "")
+        if m:
+            return "skill", m.group(1)
+        return "builtin", name
+    if name in BUILTIN_TOOLS:
+        return "builtin", name
+    return "mcp", name
 
 
 def param(name, default=""):
@@ -203,12 +158,13 @@ def tool_calls_of(content):
 
 
 class State:
-    def __init__(self, workdir, task, model, auto_finish=True):
-        self.lock = threading.Lock()
+    def __init__(self, workdir, task, model):
+        # RLock：snapshot() 持锁后还会调 tool_stats()/conclusion()（内部再取锁），
+        # 普通 Lock 会自锁死——处理线程永久攥锁，事件读取线程随之卡死（exec 2135 事故）
+        self.lock = threading.RLock()
         self.workdir = workdir
         self.task = task
         self.model = model
-        self.auto_finish = auto_finish
         self.branch = git_branch(workdir)
         self.session_id = ""
         self.session_file = ""
@@ -217,13 +173,11 @@ class State:
         self.dropped = 0
         self._next_i = 0
         self.busy = False
-        self.waiting_answer = False  # 兜底规则：pi 以问号收尾，等待用户回答
-        self.pending_question = None  # ask_user 工具挂起中的提问 {id,question,kind,options,answer,event}
-        self.finished = False   # 用户点了完成
-        self.aborted = False    # 用户点了中止
+        self.finished = False   # agent_settled 自动完成
         self.error = None       # pi 崩溃/超时原因
         self.turns = 0
         self.tool_calls = 0
+        self.tool_log = []      # [{name, args, isError, ts}] 逐次调用日志
         self._pending_tools = {}  # toolCallId -> {name, args}
 
     def add(self, role, text="", name="", args="", is_error=False, tools=None):
@@ -249,19 +203,48 @@ class State:
                 self.messages = self.messages[overflow:]
                 self.dropped += overflow
 
+    def add_tool_call(self, name, args, is_error):
+        with self.lock:
+            self.tool_log.append({
+                "name": name,
+                "args": trunc(args, 300),
+                "isError": bool(is_error),
+                "ts": int(time.time() * 1000),
+            })
+            if len(self.tool_log) > MAX_TOOL_LOG:
+                self.tool_log = self.tool_log[-MAX_TOOL_LOG:]
+
+    def tool_stats(self):
+        """汇总工具调用：skills / mcp / builtin 三组（名称→次数），附最近调用列表。"""
+        skills, mcp, builtin = {}, {}, {}
+        with self.lock:
+            log_entries = list(self.tool_log)
+        for e in log_entries:
+            cat, label = classify_tool(e["name"], e.get("args") or "")
+            bucket = {"skill": skills, "mcp": mcp}.get(cat, builtin)
+            bucket[label] = bucket.get(label, 0) + 1
+        return {
+            "total": len(log_entries),
+            "skills": skills,
+            "mcp": mcp,
+            "builtin": builtin,
+            "recent": log_entries[-20:],
+        }
+
+    def conclusion(self):
+        with self.lock:
+            return next(
+                (m["text"] for m in reversed(self.messages) if m["role"] == "assistant" and m["text"]),
+                "",
+            )
+
     def snapshot(self, since):
         with self.lock:
             offset = max(0, since - self.dropped)
             msgs = self.messages[offset:]
-            pq = self.pending_question
-            pending = {k: pq[k] for k in ("id", "question", "kind", "options")} if pq else None
             return {
                 "busy": self.busy,
-                "waiting_answer": self.waiting_answer,
-                "pending_question": pending,
-                "auto_finish": self.auto_finish,
                 "finished": self.finished,
-                "aborted": self.aborted,
                 "error": self.error,
                 "session_id": self.session_id,
                 "session_file": self.session_file,
@@ -275,6 +258,8 @@ class State:
                 "total": self.dropped + len(self.messages),
                 "turns": self.turns,
                 "tool_calls": self.tool_calls,
+                "tool_stats": self.tool_stats(),
+                "conclusion": trunc(self.conclusion(), MAX_MSG_CHARS),
                 "messages": msgs,
                 "resume_command": resume_command(self.session_file, self.workdir),
             }
@@ -359,11 +344,10 @@ class PiRpc:
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
+    """只读状态桥：仅 GET /state 与 /health，无任何交互端点。"""
+
     state = None       # State
-    pi = None          # PiRpc
     token = ""
-    finish_event = None
-    abort_event = None
 
     def log_message(self, *a):
         pass
@@ -371,7 +355,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     # --- 工具 ---
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Vibe-Token")
 
     def _auth_ok(self):
@@ -390,18 +374,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
-
-    def _ask_respond(self, pend, answer):
-        # 应答成功才清除挂起；写入失败（客户端已被 undici headersTimeout 断开等）
-        # 保留 pend（含已记录的答案），扩展重连重发 /ask 时直接补发答案，用户回答不丢
-        try:
-            self._json(200, {"answer": answer})
-        except OSError:
-            log(f"提问应答发送失败（客户端已断开），保留问题等待重连: {pend['question'][:60]}")
-            return
-        with self.state.lock:
-            if self.state.pending_question and self.state.pending_question["id"] == pend["id"]:
-                self.state.pending_question = None
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -422,136 +394,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):
-        if not self._auth_ok():
-            return self._json(401, {"error": "unauthorized"})
-        from urllib.parse import urlparse
-        u = urlparse(self.path)
-        length = int(self.headers.get("Content-Length") or 0)
-        try:
-            body = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError:
-            return self._json(400, {"error": "invalid json"})
-
-        if u.path == "/prompt":
-            if self.state.finished or self.state.aborted:
-                return self._json(409, {"error": "会话已结束"})
-            if self.pi is None:
-                return self._json(503, {"error": "pi 尚未就绪"})
-            msg = (body.get("message") or "").strip()
-            if not msg:
-                return self._json(400, {"error": "message 为空"})
-            was_busy = self.state.busy
-            if was_busy:
-                ok = self.pi.send({"type": "prompt", "message": msg, "streamingBehavior": "steer"})
-            else:
-                ok = self.pi.send({"type": "prompt", "message": msg})
-            if ok:
-                self.state.add("user", msg)
-                with self.state.lock:
-                    self.state.busy = True
-                    self.state.waiting_answer = False
-                return self._json(200, {"ok": True, "mode": "steer" if was_busy else "prompt"})
-            return self._json(502, {"error": "写入 pi 失败，进程可能已退出"})
-
-        if u.path == "/finish":
-            self.state.finished = True
-            self.finish_event.set()
-            return self._json(200, {"ok": True})
-
-        if u.path == "/abort":
-            self.state.aborted = True
-            self.abort_event.set()
-            return self._json(200, {"ok": True})
-
-        # --- ask_user 工具通道 ---
-        if u.path == "/ask":
-            # pi 扩展调用：登记问题并长挂起，直到用户回答 / 中止 / 完成。
-            # 支持断线重挂：扩展 fetch 被断开（undici headersTimeout 默认 300s 会杀长连接）后
-            # 会以相同 question 重发 /ask，桥复用原 pend 继续等待；若答案已提交过
-            # （上次响应没送达），直接补发，保证用户的回答最终到达 pi。
-            if self.state.finished or self.state.aborted:
-                return self._json(200, {"aborted": True})
-            question = (body.get("question") or "").strip()
-            if not question:
-                return self._json(400, {"error": "question 为空"})
-            with self.state.lock:
-                pend = self.state.pending_question
-                if pend and pend["question"] != question:
-                    return self._json(409, {"error": "已有待回答的问题，请等用户回答后再提问"})
-                created = pend is None
-                if created:
-                    pend = {
-                        "id": secrets.token_hex(4),
-                        "question": question,
-                        "kind": body.get("kind") or "question",
-                        "options": [str(o) for o in (body.get("options") or [])][:8],
-                        "answer": None,
-                        "event": threading.Event(),
-                    }
-                    self.state.pending_question = pend
-                answered = pend["answer"]
-            # 注：state.add() 内部会再次取锁，锁不可重入，必须在锁外调用
-            if created:
-                self.state.add("assistant", f"[提问] {question}")
-                log(f"pi 提问（{pend['kind']}），等待用户回答: {question[:80]}")
-            else:
-                log(f"pi 重挂同一问题（客户端重连）: {question[:60]}")
-            if answered is not None:
-                return self._ask_respond(pend, answered)
-            while not pend["event"].wait(1):
-                if self.state.finished or self.state.aborted:
-                    break
-            with self.state.lock:
-                answer = pend["answer"]
-            if answer is None:
-                with self.state.lock:
-                    if self.state.pending_question and self.state.pending_question["id"] == pend["id"]:
-                        self.state.pending_question = None
-                return self._json(200, {"aborted": True})
-            return self._ask_respond(pend, answer)
-
-        if u.path == "/answer":
-            # 弹窗提交答案，唤醒挂起的 /ask
-            qid = body.get("id") or ""
-            answer = str(body.get("answer") or "").strip()
-            if not answer:
-                return self._json(400, {"error": "answer 为空"})
-            with self.state.lock:
-                pend = self.state.pending_question
-                if not pend or (qid and pend["id"] != qid):
-                    return self._json(409, {"error": "当前没有待回答的问题"})
-                pend["answer"] = answer
-                pend["event"].set()
-            self.state.add("user", f"[回答提问] {answer}")
-            log(f"用户已回答提问: {answer[:80]}")
-            return self._json(200, {"ok": True})
-
-        return self._json(404, {"error": "not found"})
+        # 纯执行模式：无任何交互端点
+        return self._json(410, {"error": "纯执行模式：桥不提供交互端点"})
 
 
 def maybe_auto_finish(state):
-    """agent_settled 后调用：auto_finish 开启时判定是否自动结束节点。
-
-    末条助手回复以 ? / ？ 结尾视为 pi 在向用户提问 → 保持 running 等待回答；
-    否则自动置成功，流水线继续。
-    """
-    if not state.auto_finish:
-        return
-    if state.finished or state.aborted or state.error:
-        return
-    with state.lock:
-        if state.pending_question:
-            return  # ask_user 挂起中（理论不会在 settled 时出现，防競态）
-        last_text = next(
-            (m["text"] for m in reversed(state.messages) if m["role"] == "assistant" and m["text"]),
-            "",
-        ).strip()
-    if last_text and QUESTION_RE.search(last_text):
-        with state.lock:
-            state.waiting_answer = True
-        log("pi 以提问收尾，保持运行，等待弹窗回答（或手动点「完成」）")
+    """agent_settled 后调用：无条件自动完成节点（纯执行模式）。"""
+    if state.finished or state.error:
         return
     log("pi 回合结束，自动完成节点")
+    state.finished = True
     AUTO_FINISH_EVENT.set()
 
 
@@ -576,7 +428,6 @@ def handle_event(state, ev):
     if t == "turn_start":
         with state.lock:
             state.busy = True
-            state.waiting_answer = False
     elif t == "agent_end":
         with state.lock:
             state.busy = False
@@ -595,13 +446,17 @@ def handle_event(state, ev):
                 "args": trunc(json.dumps(ev.get("args"), ensure_ascii=False), 300),
             }
     elif t == "tool_execution_end":
+        pending = None
         with state.lock:
             state.tool_calls += 1
             pending = state._pending_tools.pop(ev.get("toolCallId", ""), {})
+        name = pending.get("name", ev.get("toolName", "?"))
+        args = pending.get("args", "")
+        is_error = bool(ev.get("isError"))
+        state.add_tool_call(name, args, is_error)
         result = ev.get("result")
         preview = trunc(result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str), 500)
-        state.add("tool", preview, name=pending.get("name", ev.get("toolName", "?")),
-                  args=pending.get("args", ""), is_error=bool(ev.get("isError")))
+        state.add("tool", preview, name=name, args=args, is_error=is_error)
     elif t == "message_end":
         msg = ev.get("message") or {}
         role = msg.get("role")
@@ -609,7 +464,7 @@ def handle_event(state, ev):
         if role == "user":
             text = text_of_content(content)
             with state.lock:
-                # 去重：入口/桥对用户消息做了乐观追加，pi 的 message_end 会再回显一次
+                # 去重：入口对用户消息做了乐观追加，pi 的 message_end 会再回显一次
                 if state.messages and state.messages[-1]["role"] == "user" and state.messages[-1]["text"] == trunc(text):
                     return
             state.add("user", text)
@@ -641,10 +496,9 @@ def emit_outputs(state, status):
     """打印 flowx-yaml 输出块。"""
     with state.lock:
         msgs = list(state.messages[-OUT_MSGS:])
-        last_assistant = next((m["text"] for m in reversed(state.messages)
-                               if m["role"] == "assistant" and m["text"]), "")
         turns, tool_calls = state.turns, state.tool_calls
         dropped = state.dropped
+    conclusion = state.conclusion()
     transcript = json.dumps(msgs, ensure_ascii=False)
     while len(transcript) > OUT_CHARS and msgs:
         msgs = msgs[len(msgs) // 2:]
@@ -652,7 +506,9 @@ def emit_outputs(state, status):
 
     fields = {
         "status": status,
-        "summary": trunc(last_assistant, 2000),
+        "summary": trunc(conclusion, 2000),
+        "conclusion": trunc(conclusion, MAX_MSG_CHARS),
+        "tool_stats": json.dumps(state.tool_stats(), ensure_ascii=False),
         "session_id": state.session_id,
         "session_dir": os.path.dirname(state.session_file) if state.session_file else "",
         "workdir": state.workdir,
@@ -676,7 +532,6 @@ def main():
     model = param("model")
     timeout = int(param("timeout", "172800") or "172800")  # 默认 48 小时
     bridge_port = int(param("bridge_port", "0") or 0)
-    auto_finish = param("auto_finish", "true").strip().lower() not in ("0", "false", "no", "off")
 
     if not task:
         log_error("错误: task 参数为空")
@@ -688,11 +543,9 @@ def main():
 
     vibe_dir = os.path.join(workdir, ".pi-vibe")
 
-    # 会话按 执行实例 × 节点 隔离：同一 workdir 允许被流水线中多个本节点复用
-    # （如方案确认/联调验收都在项目根目录），每个节点有独立的会话子目录与
-    # execution-id 标记，避免误续聊同 workdir 下其他节点的会话；pi -c 只在
-    # 本节点目录内挑最新会话，也不会串到别的节点。无 FLOWX_NODE_ID
-    # （旧版运行时 / mock）时回退到共享 sessions 根目录的旧行为。
+    # 会话按 执行实例 × 节点 隔离：同一 workdir 允许被流水线中多个本节点复用，
+    # 每个节点有独立的会话子目录与 execution-id 标记；pi -c 只在本节点目录内
+    # 挑最新会话。无 FLOWX_NODE_ID（旧版运行时 / mock）时回退共享 sessions 根目录。
     node_id = re.sub(r"[^A-Za-z0-9_-]", "_", os.environ.get("FLOWX_NODE_ID", ""))
     if node_id:
         sessions_dir = os.path.join(vibe_dir, "sessions", node_id)
@@ -702,7 +555,7 @@ def main():
         marker_path = os.path.join(vibe_dir, "execution-id")
     os.makedirs(sessions_dir, exist_ok=True)
 
-    state = State(workdir, task, model, auto_finish)
+    state = State(workdir, task, model)
 
     # 同一执行内同一节点的续跑/重入（执行 ID 相同）才 -c 续聊；
     # 全新执行或同 workdir 的其他节点，开新会话（旧会话文件保留，仅不再自动接入）。
@@ -724,20 +577,12 @@ def main():
     else:
         # 无执行标识（旧版运行时 / mock），回退旧行为：有会话即续聊
         state.resumed = has_sessions
-    log(f"工作区: {workdir} 分支: {state.branch or '(非 git 仓库)'} 续聊: {state.resumed} 自动完成: {auto_finish}")
+    log(f"工作区: {workdir} 分支: {state.branch or '(非 git 仓库)'} 续聊: {state.resumed}（纯执行模式）")
 
-    # --- 写 ask_user 扩展文件 ---
-    ext_path = os.path.join(vibe_dir, "ask-user-extension.ts")
-    with open(ext_path, "w", encoding="utf-8") as f:
-        f.write(ASK_USER_EXTENSION)
-
-    # --- 启动 HTTP 桥（先于 pi，便于向 pi 注入桥地址） ---
+    # --- 启动只读 HTTP 桥 ---
     token = secrets.token_hex(8)
     BridgeHandler.state = state
-    BridgeHandler.pi = None
     BridgeHandler.token = token
-    BridgeHandler.finish_event = threading.Event()
-    BridgeHandler.abort_event = threading.Event()
     # bridge_port=0（默认）由内核直接分配空闲端口——不要用「先探测再绑定」的两步式
     # 选口：并行节点会同时探到同一空闲端口，绑定方必有一边 EADDRINUSE（exec 149 事故）。
     server = ThreadingHTTPServer(("127.0.0.1", bridge_port), BridgeHandler)
@@ -747,16 +592,13 @@ def main():
     # 发现行：画布组件从执行日志解析
     bridge_url = f"http://127.0.0.1:{port}"
     print(f"VIBE_BRIDGE url={bridge_url} token={token}", flush=True)
-    log(f"交互桥已就绪: {bridge_url}")
+    log(f"状态桥已就绪: {bridge_url}")
 
-    # --- 启动 pi rpc（注入 ask_user 扩展与桥地址） ---
+    # --- 启动 pi rpc ---
     pi = PiRpc(
         workdir, sessions_dir, model, state.resumed,
         lambda ev: handle_event(state, ev),
-        extra_args=["-e", ext_path],
-        extra_env={"VIBE_BRIDGE_URL": bridge_url, "VIBE_BRIDGE_TOKEN": token},
     )
-    BridgeHandler.pi = pi
 
     def on_signal(signum, frame):
         pi.terminate()
@@ -764,27 +606,30 @@ def main():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 
-    # --- 初始化会话 ---
+    # --- 初始化会话并下发任务 ---
+    # 纯执行模式：task 每次运行都作为 prompt 发送——全新会话带无人值守前缀；
+    # 续聊重入时作为后续指令追加（上下文里已有历史，不再加前缀）。
     time.sleep(1)  # 等 pi rpc 启动
     pi.send({"type": "get_state"})
     if state.resumed:
         pi.send({"type": "get_messages"})
-        log("续聊模式：task 不重复发送，请在画布弹窗中继续对话")
-    else:
         state.add("user", task)
         with state.lock:
             state.busy = True
         pi.send({"type": "prompt", "message": task})
+    else:
+        first = SOLO_PREFIX + task
+        state.add("user", first)
+        with state.lock:
+            state.busy = True
+        pi.send({"type": "prompt", "message": first})
 
     # --- 主等待循环 ---
     start = time.time()
     status = None
     while True:
-        if BridgeHandler.finish_event.is_set() or AUTO_FINISH_EVENT.is_set():
+        if AUTO_FINISH_EVENT.is_set():
             status = "success"
-            break
-        if BridgeHandler.abort_event.is_set():
-            status = "aborted"
             break
         rc = pi.poll()
         if rc is not None:

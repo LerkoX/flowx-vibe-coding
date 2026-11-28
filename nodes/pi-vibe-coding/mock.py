@@ -27,9 +27,19 @@ transcript = [
      "text": "已完成重构：\n- login.ts 拆分为 authenticate / authorize 两层\n- session.ts 增加过期刷新\n- 所有测试通过", "ts": now - 5_000},
 ]
 
+tool_stats = {
+    "total": 4,
+    "skills": {"flowx-studio": 1},
+    "mcp": {"chrome_navigate": 2},
+    "builtin": {"bash": 1},
+    "recent": [],
+}
+
 fields = {
     "status": "success",
     "summary": transcript[-1]["text"],
+    "conclusion": transcript[-1]["text"],
+    "tool_stats": json.dumps(tool_stats, ensure_ascii=False),
     "session_id": "mock-01a08d53-3e7e-7ce3-b78a-590bcc18e240",
     "session_dir": os.path.join(workdir, ".pi-vibe", "sessions"),
     "workdir": workdir,

@@ -1,13 +1,12 @@
 {
   "name": "pi-vibe-coding",
   "displayName": "Vibe Coding (pi)",
-  "description": "驱动本机 pi CLI 执行 vibe coding 任务的交互式节点。节点运行期间通过内置本地 HTTP 桥向画布组件提供实时对话与输入交互。内置 ask_user 工具：pi 需要用户输入/确认时调用它，节点挂起等待弹窗回答后继续；pi 回合结束且无提问时自动置成功（绿灯）。点「中止」或 pi 异常退出或超时（默认 48 小时）则失败（红灯）。pi 会话持久化在 <workdir>/.pi-vibe/sessions/<节点ID>/ 并按 执行实例 × 节点 隔离：同一执行的同一节点重入（execution continue / 重跑）自动续聊，其他节点（即使共用 workdir）与全新运行都自动开启新会话。仅支持 local 执行器。⚠️ 多个本节点并行运行同一 workdir 时会话已隔离，但 pi 进程并发改同一工作树仍可能互相干扰，并行场景建议为每个节点配置独立子目录（如 project/backend、project/frontend）。",
-  "version": "1.0.3",
+  "description": "驱动本机 pi CLI 无人值守执行 vibe coding 任务的纯执行节点。下发任务后 pi 自主完成（首个 prompt 自动带「无人值守、不要提问」前缀，不注入 ask_user 扩展，画布无输入交互）；pi 回合结束自动置成功（绿灯），崩溃/超时（默认 48 小时）置失败（红灯）。画布组件实时展示对话 transcript、结论（末条助手回复）与工具调用统计（skill：read */skills/*/SKILL.md 判定；MCP/扩展：内置工具集之外的工具名；其余为内置）。pi 会话持久化在 <workdir>/.pi-vibe/sessions/<节点ID>/ 并按 执行实例 × 节点 隔离：同一执行内重入（execution continue / 重跑）自动 -c 续聊并把 task 作为后续指令再次发送，全新执行开新会话。仅支持 local 执行器。⚠️ 并行运行多个本节点共用 workdir 时，pi 进程并发改同一工作树可能互相干扰，建议各配独立子目录。",
+  "version": "1.0.4",
   "author": "flowx-team",
   "tags": [
     "vibe-coding",
     "pi",
-    "interactive",
     "agent"
   ],
   "icon": "🤖",
@@ -17,7 +16,7 @@
     {
       "name": "task",
       "type": "string",
-      "description": "交给 pi 执行的任务描述（自然语言）。仅首次运行时作为首个 prompt 发送；节点重入续聊时不重复发送，由用户在聊天弹窗中继续输入",
+      "description": "交给 pi 执行的任务描述（自然语言）。每次运行都作为 prompt 发送：全新会话自动带无人值守前缀；续聊重入时作为后续指令追加",
       "required": true
     },
     {
@@ -36,23 +35,16 @@
     {
       "name": "timeout",
       "type": "string",
-      "description": "节点整体超时秒数，默认 172800（48 小时），0 表示不限。等待用户回答提问的时间也计入；超时按失败处理（红灯）",
+      "description": "节点整体超时秒数，默认 172800（48 小时），0 表示不限；超时按失败处理（红灯）",
       "required": false,
       "default": "172800"
     },
     {
       "name": "bridge_port",
       "type": "string",
-      "description": "本地交互桥监听端口，0（默认）表示由内核自动分配空闲端口，可安全并行运行多个节点；仅端口冲突排查时才需要手动指定。桥绑定 127.0.0.1，仅本机浏览器可达",
+      "description": "本地状态桥监听端口，0（默认）表示由内核自动分配空闲端口，可安全并行运行多个节点；仅端口冲突排查时才需要手动指定。桥绑定 127.0.0.1，仅本机浏览器可达",
       "required": false,
       "default": "0"
-    },
-    {
-      "name": "auto_finish",
-      "type": "string",
-      "description": "回合结束自动完成：true（默认）= pi 回合完全结束且无待回答提问时自动置成功（绿灯）放行下游；pi 需要提问/确认时会调用内置 ask_user 工具挂起等待弹窗回答（未调工具但以问号结尾也会兜底的等待回答）。false = 旧行为，始终等待人工点「完成任务」",
-      "required": false,
-      "default": "true"
     }
   ],
   "env": {
@@ -60,19 +52,28 @@
     "VIBE_WORKDIR": "{{ Param.workdir }}",
     "VIBE_MODEL": "{{ Param.model }}",
     "VIBE_TIMEOUT": "{{ Param.timeout }}",
-    "VIBE_BRIDGE_PORT": "{{ Param.bridge_port }}",
-    "VIBE_AUTO_FINISH": "{{ Param.auto_finish }}"
+    "VIBE_BRIDGE_PORT": "{{ Param.bridge_port }}"
   },
   "outputs": [
     {
       "name": "status",
       "type": "string",
-      "description": "结束方式：success（用户点完成或 auto_finish 自动完成）/ aborted（用户中止）/ timeout / error"
+      "description": "结束方式：success（pi 回合结束自动完成）/ timeout / error"
     },
     {
       "name": "summary",
       "type": "string",
       "description": "最后一条助手回复文本（截断 2000 字符），供下游节点接线"
+    },
+    {
+      "name": "conclusion",
+      "type": "string",
+      "description": "结论：最后一条助手回复全文（截断 5000 字符），画布弹窗「结论」区同源"
+    },
+    {
+      "name": "tool_stats",
+      "type": "string",
+      "description": "工具调用统计 JSON：{total, skills:{名:次数}, mcp:{名:次数}, builtin:{名:次数}, recent:[最近20条调用]}"
     },
     {
       "name": "session_id",
