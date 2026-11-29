@@ -14,10 +14,11 @@
     skill（read 调用且路径匹配 */skills/<名>/SKILL.md）、
     mcp（工具名不在内置集 read/write/edit/bash/grep/find/ls/web_search/web_fetch）、
     builtin（其余），经 /state.tool_stats 与节点输出 tool_stats 暴露；
-  - pi 会话持久化在 <workdir>/.pi-vibe/，按 执行实例 × 节点 隔离：
-    会话目录为 <workdir>/.pi-vibe/sessions/<节点ID>/；同一执行内同一节点
-    重入（execution continue / 重跑）自动 -c 续聊并把 task 作为后续指令
-    再次发送；全新执行一律开新会话。
+  - pi 会话按节点隔离持久化在 <workdir>/.pi-vibe/sessions/<节点ID>/，
+    **每次运行一律开新会话，不做 -c 续聊**——纯执行模式没有聊天 UI，
+    重跑（execution continue --from）的语义是「重做」而非「继续聊」，
+    fresh 上下文配合 git 检查点回滚才是干净的重做；
+    旧会话文件保留，outputs.resume_command 可用于终端手动接管最新会话。
 
 桥接发现：启动后向 stdout 打印一行
   VIBE_BRIDGE url=http://127.0.0.1:<port> token=<token>
@@ -477,26 +478,6 @@ def handle_event(state, ev):
             state.add("assistant", text_of_content(content), tools=tool_calls_of(content))
 
 
-def rebuild_history(state, messages):
-    """续聊重入：从 get_messages 结果重建对话记录。"""
-    count = 0
-    for msg in messages:
-        role = msg.get("role")
-        content = msg.get("content")
-        if role == "user":
-            state.add("user", text_of_content(content))
-            count += 1
-        elif role == "assistant":
-            state.add("assistant", text_of_content(content), tools=tool_calls_of(content))
-            count += 1
-        elif role == "toolResult":
-            preview = trunc(json.dumps(msg.get("content"), ensure_ascii=False, default=str), 500)
-            state.add("tool", preview, name=msg.get("toolName", "?"),
-                      is_error=bool(msg.get("isError")))
-            count += 1
-    log(f"已从历史会话重建 {count} 条消息")
-
-
 def emit_outputs(state, status):
     """打印 flowx-yaml 输出块。"""
     with state.lock:
@@ -557,41 +538,16 @@ def main():
 
     vibe_dir = os.path.join(workdir, ".pi-vibe")
 
-    # 会话按 执行实例 × 节点 隔离：同一 workdir 允许被流水线中多个本节点复用，
-    # 每个节点有独立的会话子目录与 execution-id 标记；pi -c 只在本节点目录内
-    # 挑最新会话。无 FLOWX_NODE_ID（旧版运行时 / mock）时回退共享 sessions 根目录。
+    # 会话按节点隔离（同一 workdir 允许被流水线中多个本节点复用）。
+    # 每次运行一律开新会话（1.2.0 起移除 -c 续聊：重跑=重做）；
+    # 旧会话文件保留在目录中，供终端 resume_command 手动接管最新会话。
     node_id = re.sub(r"[^A-Za-z0-9_-]", "_", os.environ.get("FLOWX_NODE_ID", ""))
-    if node_id:
-        sessions_dir = os.path.join(vibe_dir, "sessions", node_id)
-        marker_path = os.path.join(vibe_dir, f"execution-id.{node_id}")
-    else:
-        sessions_dir = os.path.join(vibe_dir, "sessions")
-        marker_path = os.path.join(vibe_dir, "execution-id")
+    sessions_dir = (os.path.join(vibe_dir, "sessions", node_id)
+                    if node_id else os.path.join(vibe_dir, "sessions"))
     os.makedirs(sessions_dir, exist_ok=True)
 
     state = State(workdir, task, model)
-
-    # 同一执行内同一节点的续跑/重入（执行 ID 相同）才 -c 续聊；
-    # 全新执行或同 workdir 的其他节点，开新会话（旧会话文件保留，仅不再自动接入）。
-    has_sessions = any(f.endswith(".jsonl") for f in os.listdir(sessions_dir))
-    exec_id = os.environ.get("FLOWX_WORKFLOW_ID", "")
-    prev_exec_id = ""
-    try:
-        with open(marker_path, encoding="utf-8") as f:
-            prev_exec_id = f.read().strip()
-    except OSError:
-        pass
-    if exec_id:
-        state.resumed = has_sessions and prev_exec_id == exec_id
-        try:
-            with open(marker_path, "w", encoding="utf-8") as f:
-                f.write(exec_id)
-        except OSError as e:
-            log(f"警告: 写入 execution-id 标记失败: {e}")
-    else:
-        # 无执行标识（旧版运行时 / mock），回退旧行为：有会话即续聊
-        state.resumed = has_sessions
-    log(f"工作区: {workdir} 分支: {state.branch or '(非 git 仓库)'} 续聊: {state.resumed}（纯执行模式）")
+    log(f"工作区: {workdir} 分支: {state.branch or '(非 git 仓库)'} 会话: 全新（不支持续聊，重跑=重做）")
     if extra_pi_args:
         log(f"工具限制: {' '.join(extra_pi_args)}")
 
@@ -624,22 +580,14 @@ def main():
     signal.signal(signal.SIGINT, on_signal)
 
     # --- 初始化会话并下发任务 ---
-    # 纯执行模式：task 每次运行都作为 prompt 发送——全新会话带无人值守前缀；
-    # 续聊重入时作为后续指令追加（上下文里已有历史，不再加前缀）。
+    # 纯执行模式：每次运行都开新会话，task 带无人值守前缀作为首个 prompt。
     time.sleep(1)  # 等 pi rpc 启动
     pi.send({"type": "get_state"})
-    if state.resumed:
-        pi.send({"type": "get_messages"})
-        state.add("user", task)
-        with state.lock:
-            state.busy = True
-        pi.send({"type": "prompt", "message": task})
-    else:
-        first = SOLO_PREFIX + task
-        state.add("user", first)
-        with state.lock:
-            state.busy = True
-        pi.send({"type": "prompt", "message": first})
+    first = SOLO_PREFIX + task
+    state.add("user", first)
+    with state.lock:
+        state.busy = True
+    pi.send({"type": "prompt", "message": first})
 
     # --- 主等待循环 ---
     start = time.time()

@@ -1,0 +1,97 @@
+{
+  "name": "git-worktree",
+  "displayName": "Git Worktree",
+  "description": "为 vibe coding 流水线创建/移除 git worktree 隔离工作区（仅 local 执行器）。create：从主仓库当前 HEAD 切出独立工作区（分支默认 flowx/<执行ID>/<节点ID>，落点默认 <repo>/.flowx/worktrees/<分支扁平化>），已存在则幂等复用；输出 path/branch/commit 供下游 pi-vibe-coding 节点的 workdir 整值绑定，实现并行分支互不干扰的结构性隔离。remove：git worktree remove --force 回收工作区，可选同时删除分支。⚠️ worktree 落在仓库内 .flowx/ 目录下，主仓库应把 .flowx/ 加入 .gitignore。",
+  "version": "1.0.0",
+  "author": "flowx-team",
+  "tags": [
+    "git",
+    "worktree",
+    "vibe-coding"
+  ],
+  "icon": "🌿",
+  "language": "python",
+  "entry": "main.py",
+  "parameters": [
+    {
+      "name": "repo",
+      "type": "string",
+      "description": "主 git 仓库路径（worktree 从它的当前 HEAD 切出）",
+      "required": true
+    },
+    {
+      "name": "action",
+      "type": "string",
+      "description": "create（创建/复用工作区，默认）或 remove（回收工作区）",
+      "required": false,
+      "default": "create"
+    },
+    {
+      "name": "branch",
+      "type": "string",
+      "description": "worktree 检出的分支名。留空默认 flowx/<执行ID>/<节点ID>（流程内自动唯一）；分支已存在则直接检出，不存在则从 HEAD 新建",
+      "required": false,
+      "default": ""
+    },
+    {
+      "name": "path",
+      "type": "string",
+      "description": "worktree 落点路径。留空默认 <repo>/.flowx/worktrees/<分支名扁平化>；已存在且已注册为 worktree 时幂等复用",
+      "required": false,
+      "default": ""
+    },
+    {
+      "name": "delete_branch",
+      "type": "string",
+      "description": "仅 action=remove 生效：1 表示回收工作区后同时删除分支（git branch -D），默认 0 保留分支",
+      "required": false,
+      "default": "0"
+    }
+  ],
+  "env": {
+    "WORKTREE_REPO": "{{ Param.repo }}",
+    "WORKTREE_ACTION": "{{ Param.action }}",
+    "WORKTREE_BRANCH": "{{ Param.branch }}",
+    "WORKTREE_PATH": "{{ Param.path }}",
+    "WORKTREE_DELETE_BRANCH": "{{ Param.delete_branch }}"
+  },
+  "outputs": [
+    {
+      "name": "path",
+      "type": "string",
+      "description": "worktree 落点路径（下游 pi-vibe-coding 的 workdir 绑定它）"
+    },
+    {
+      "name": "branch",
+      "type": "string",
+      "description": "worktree 检出的分支名"
+    },
+    {
+      "name": "commit",
+      "type": "string",
+      "description": "worktree HEAD 的 commit sha（create 时输出）"
+    },
+    {
+      "name": "status",
+      "type": "string",
+      "description": "created / reused / removed"
+    }
+  ],
+  "extract": {
+    "type": "codec-block"
+  },
+  "ui": {
+    "entry": "ui/node-widget.js",
+    "width": 300,
+    "height": 230,
+    "collapsed": false,
+    "apiVersion": 1
+  },
+  "timeout": 120,
+  "executor": {
+    "supportedTypes": [
+      "local"
+    ],
+    "preferredType": "local"
+  }
+}
