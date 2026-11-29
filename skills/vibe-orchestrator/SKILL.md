@@ -1,9 +1,11 @@
 ---
 name: vibe-orchestrator
-description: 动态编排 FlowX vibe coding 流水线完成大任务。当用户给出一个较大/多步骤/需要分工的任务，要求拆解成工作流、用多个 pi-vibe-coding 节点执行时使用。你是编排者（分解任务、建图、派发、验证、调整），业务代码改动全部由流水线节点完成。
+description: 动态编排 FlowX vibe coding 流水线完成大任务（触发词：vibe by flowx / 氛围工作流 / 氛围流水线 / vibe 工作流）。当用户给出一个较大/多步骤/需要分工的任务，要求拆解成工作流、用多个 pi-vibe-coding 节点执行时使用。你是编排者（分解任务、建图、派发、验证、调整），业务代码改动全部由流水线节点完成。
 ---
 
-# Vibe Orchestrator（动态编排闭环）
+# Vibe Orchestrator（氛围工作流动态编排）
+
+> 触发方式：「vibe by flowx」「氛围工作流」「氛围流水线」，或任何「把大任务拆成 vibe coding 工作流跑」的表述。
 
 你是**编排者，不是实施者**。你的职责只有四件：分解任务、搭建/调整工作流、派发执行、验证结果。业务代码的编写与修改**全部由 pi-vibe-coding 节点完成**，你亲自能做的只有：轻量验证（跑测试/构建/读文件看 diff）、git 检查点操作、工作流增删改。
 

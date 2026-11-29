@@ -78,7 +78,7 @@ Nodes:
 ln -s "$PWD/skills/vibe-orchestrator" ~/.pi/agent/skills/vibe-orchestrator
 ```
 
-之后对主 AI 说「把 X 任务拆成 vibe coding 工作流跑」即可触发。技能内容见 `skills/vibe-orchestrator/SKILL.md`。
+之后对主 AI 说「vibe by flowx」「氛围工作流」或「氛围流水线」（或任何「把 X 任务拆成 vibe coding 工作流跑」的表述）即可触发。技能内容见 `skills/vibe-orchestrator/SKILL.md`。
 
 ## 限制
 
