@@ -27,6 +27,11 @@
   VIBE_TASK         任务描述（每次运行都作为 prompt 发送）
   VIBE_WORKDIR      pi 工作目录（会话状态存于 <workdir>/.pi-vibe/）
   VIBE_MODEL        可选，透传 --model
+  VIBE_TOOLS        可选，透传 --tools（逗号分隔）。纯名字 = 白名单替换默认集
+                    （默认 read/bash/edit/write，不给就没有了）；纯 +name/-name
+                    形式 = 在默认集上增减；支持 * 通配
+  VIBE_EXCLUDE_TOOLS 可选，透传 --exclude-tools（逗号分隔，支持 * 通配），
+                    在其它选择结果之后禁用，MCP 工具可用 'mcp__*' 整体禁用
   VIBE_TIMEOUT      秒，0 表示不限，默认 172800（48 小时）
   VIBE_BRIDGE_PORT  桥接端口，0 表示由内核自动分配空闲端口（默认，避免并行节点端口冲突）
 
@@ -532,6 +537,15 @@ def main():
     model = param("model")
     timeout = int(param("timeout", "172800") or "172800")  # 默认 48 小时
     bridge_port = int(param("bridge_port", "0") or 0)
+    tools = param("tools").strip()
+    exclude_tools = param("exclude_tools").strip()
+
+    # 工具限制：透传 pi CLI 的 --tools / --exclude-tools（docs/cli.md Tools 节）。
+    extra_pi_args = []
+    if tools:
+        extra_pi_args += ["--tools", tools]
+    if exclude_tools:
+        extra_pi_args += ["--exclude-tools", exclude_tools]
 
     if not task:
         log_error("错误: task 参数为空")
@@ -578,6 +592,8 @@ def main():
         # 无执行标识（旧版运行时 / mock），回退旧行为：有会话即续聊
         state.resumed = has_sessions
     log(f"工作区: {workdir} 分支: {state.branch or '(非 git 仓库)'} 续聊: {state.resumed}（纯执行模式）")
+    if extra_pi_args:
+        log(f"工具限制: {' '.join(extra_pi_args)}")
 
     # --- 启动只读 HTTP 桥 ---
     token = secrets.token_hex(8)
@@ -598,6 +614,7 @@ def main():
     pi = PiRpc(
         workdir, sessions_dir, model, state.resumed,
         lambda ev: handle_event(state, ev),
+        extra_args=extra_pi_args,
     )
 
     def on_signal(signum, frame):

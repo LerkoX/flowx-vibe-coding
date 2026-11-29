@@ -2,7 +2,7 @@
   "name": "pi-vibe-coding",
   "displayName": "Vibe Coding (pi)",
   "description": "驱动本机 pi CLI 无人值守执行 vibe coding 任务的纯执行节点。下发任务后 pi 自主完成（首个 prompt 自动带「无人值守、不要提问」前缀，不注入 ask_user 扩展，画布无输入交互）；pi 回合结束自动置成功（绿灯），崩溃/超时（默认 48 小时）置失败（红灯）。画布组件实时展示对话 transcript、结论（末条助手回复）与工具调用统计（skill：read */skills/*/SKILL.md 判定；MCP/扩展：内置工具集之外的工具名；其余为内置）。pi 会话持久化在 <workdir>/.pi-vibe/sessions/<节点ID>/ 并按 执行实例 × 节点 隔离：同一执行内重入（execution continue / 重跑）自动 -c 续聊并把 task 作为后续指令再次发送，全新执行开新会话。仅支持 local 执行器。⚠️ 并行运行多个本节点共用 workdir 时，pi 进程并发改同一工作树可能互相干扰，建议各配独立子目录。",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "author": "flowx-team",
   "tags": [
     "vibe-coding",
@@ -33,6 +33,20 @@
       "default": ""
     },
     {
+      "name": "tools",
+      "type": "string",
+      "description": "可选，工具白名单（透传 pi --tools，逗号分隔）。纯名字 = 替换默认集（默认 read/bash/edit/write，不给的工具就不可用），如 read,grep,find,ls,web_search 只读任务；纯 +name/-name 形式 = 在默认集上增减，如 +codemode,-write。留空不限制",
+      "required": false,
+      "default": ""
+    },
+    {
+      "name": "exclude_tools",
+      "type": "string",
+      "description": "可选，工具黑名单（透传 pi --exclude-tools，逗号分隔，支持 * 通配），在其它工具选择结果之后禁用，如 write,edit 禁止改代码、mcp__* 禁用全部 MCP 工具。留空不限制",
+      "required": false,
+      "default": ""
+    },
+    {
       "name": "timeout",
       "type": "string",
       "description": "节点整体超时秒数，默认 172800（48 小时），0 表示不限；超时按失败处理（红灯）",
@@ -51,6 +65,8 @@
     "VIBE_TASK": "{{ Param.task }}",
     "VIBE_WORKDIR": "{{ Param.workdir }}",
     "VIBE_MODEL": "{{ Param.model }}",
+    "VIBE_TOOLS": "{{ Param.tools }}",
+    "VIBE_EXCLUDE_TOOLS": "{{ Param.exclude_tools }}",
     "VIBE_TIMEOUT": "{{ Param.timeout }}",
     "VIBE_BRIDGE_PORT": "{{ Param.bridge_port }}"
   },
