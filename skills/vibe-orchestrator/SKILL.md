@@ -87,6 +87,8 @@ flowx-studio execution continue --id <E> --file snap.yaml --follow
 
 快照规则：已有节点保持原样；新节点写编写态（nodeRef+params 即可）；**success 节点任何修改都会被拒**；长 YAML 用 `yaml graph/nodes/get/add-edge/remove-edge` 局部操作，不要整份读入上下文。
 
+**终态边 `[*]`**（flowx-studio ≥ d15f03d6）：`yaml add-node --after X` 会自动处理终态——X 原有 `X --> [*]` 时重接为 `X --> New --> [*]`；X 无出边时补 `New --> [*]`；X 有其他真实出边时只加 `X --> New`（不动终态）。旧版 CLI 无此行为（残留旧终态边、新尾节点缺 `[*]` 边），升级前加的节点需手动 `yaml remove-edge/add-edge` 修正。无论新旧，**追加节点后都 `yaml graph` 看一眼**确认 `[*]` 的入边只挂在真正的末尾节点上。
+
 ### 2.2 原地重做节点
 
 ```bash
