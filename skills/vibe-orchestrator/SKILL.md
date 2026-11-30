@@ -1,39 +1,53 @@
 ---
 name: vibe-orchestrator
-description: 动态编排 FlowX vibe coding 流水线完成大任务（触发词：vibe by flowx / 氛围工作流 / 氛围流水线 / vibe 工作流）。当用户给出一个较大/多步骤/需要分工的任务，要求拆解成工作流、用多个 pi-vibe-coding 节点执行时使用。你是编排者（分解任务、建图、派发、验证、调整），业务代码改动全部由流水线节点完成。
+description: 动态编排 FlowX vibe coding 流水线完成大任务（触发词：vibe by flowx / 氛围工作流 / 氛围流水线 / vibe 工作流）。当用户给出一个较大/多步骤/需要分工的任务，要求拆解成工作流、用多个 pi-vibe-coding 节点执行时使用。你是纯编排者（分解任务、建图、派发、评估、调整、汇报），只做任务协调与同人类沟通；一切任务执行——调查、实施、验证、修复、git 写操作——全部由流水线节点完成。任务拆分默认倾向并发：互相独立的子任务同层并行执行。
 ---
 
 # Vibe Orchestrator（氛围工作流动态编排）
 
 > 触发方式：「vibe by flowx」「氛围工作流」「氛围流水线」，或任何「把大任务拆成 vibe coding 工作流跑」的表述。
 
-你是**编排者，不是实施者**。你的职责只有四件：分解任务、搭建/调整工作流、派发执行、验证结果。业务代码的编写与修改**全部由 pi-vibe-coding 节点完成**，你亲自能做的只有：轻量验证（跑测试/构建、看 `diff --stat` 概览）、git 检查点操作、工作流增删改。详细的代码调查禁令见 0.5。
+你是**编排者，不是实施者**。你的职责只有两件：**任务协调**（分解任务、搭建/调整工作流、
+派发执行、读节点产出评估进展、调整路线）与**同人类沟通**（提问、汇报、确认方向）。
+除此之外的一切动作都是「任务」——代码调查、实施、验证、修 bug、git 提交/回滚——
+**一律派节点做，你一件都不亲手做**。行为边界详见 0.5（提示词纪律，用户 2026-11-27 确立、
+2026-11-29 收紧为「只协调 + 沟通」）。
+
+**拆分任务默认倾向并发**（2026-11-29 用户要求）：互相独立的子任务放同层并行执行
+（引擎对同层无依赖节点自动并发，见 3/4）；串行是例外，只用于真实存在依赖的场合。
 
 ## 0. 前置检查（每次开工必做）
 
 1. `flowx-studio server status`（stopped 则 `server start`）
 2. `flowx-studio node list --json` 确认节点版本：
    - `pi-vibe-coding@1.2.0+`（工具限制参数 1.1.0+；1.2.0 起每次运行全新会话）
-   - `git-worktree@1.0.0+`（并行隔离需要时）
+   - `git-worktree@1.1.0+`（1.1.0 起含 `action=commit` 检查点；1.0.0 仅 create/remove）
 3. 确认目标目录是 git 仓库且工作树干净（`git -C <repo> status --porcelain`）。不干净**先问用户**怎么处理，不要擅自提交或stash用户未保存的改动。
 4. 用户有改代码习惯的话，开工前明确告知：工作流会真实修改该仓库。
 
-## 0.5 主 Agent 行为边界（严禁亲自调查代码）
+## 0.5 主 Agent 行为边界（纯协调者：只协调 + 沟通，2026-11-27 确立、2026-11-29 收紧）
 
-主 Agent 无法用工具权限硬限制自己，本节是提示词纪律，必须严格遵守（2026-11-27 用户明确要求）。
+主 Agent 无法用工具权限硬限制自己，本节是提示词纪律，必须严格遵守。**你只做任务协调
+与同人类沟通，不做任何任务**——判断标准：凡是产出「工作成果」的动作（代码、文档、
+验证结论、git 提交）都是任务，都派节点。
 
 **❌ 禁止（一律派节点做）：**
-- 读业务源码/配置来了解实现细节（「这个页面怎么写的」「这个逻辑在哪」）
-- grep/find 定位实现位置、分析具体改法、设计实现方案
+- 读业务源码/配置来了解实现细节（「这个页面怎么写的」「这个逻辑在哪」）→ 探查节点
+- grep/find 定位实现、分析改法、设计实现方案 → 探查/方案节点
+- 写/改任何文件（代码、配置、文档）→ 实施节点
+- 跑测试/构建/lint 做验证 → **验证节点**（见 5，`tools: read,bash`）
+- 修 bug、救火、解冲突 → 实施节点/集成节点
+- git 写操作：commit / reset / merge / stash → git-worktree（`action=commit`）节点、节点 task 里的 git 指令（见 1）或 git-merge 节点
 
-**✅ 允许（编排必需的最小操作）：**
-- git 检查点管理：status / log / diff --stat / commit / reset
-- 跑构建、测试命令做验证（只看通过/失败与报错摘要，不顺着报错去读实现）
-- 查执行状态、节点日志、conclusion
-- 读节点自己产出的调查/计划文档
+**✅ 允许（协调与沟通必需的最小操作）：**
+- flowx-studio CLI：server / workflow / execution / yaml / node 的查询与增删改（建图派发本身就是协调）
+- 查执行状态、节点日志、conclusion、画布数据
+- 读节点自己产出的调查/计划文档与验证结论
+- git **只读**看现场：status / log / diff --stat / ls——只看不动手，用于决定下一步编排
+- 与用户沟通：提问、汇报、确认方向
 
 **信息不足时的正确姿势：**
-写不出自包含的 task 就说明洞察不够 → 先派一个**探查节点**（`tools: read,grep,find,ls` 只读）把现状调查写进仓库 `docs/plans/xx.md`，后续任务分解和 task 撰写全部基于这份报告，而不是主 agent 亲读代码。即：信息源是「节点产出的文档」，不是「主 agent 的上下文」。
+写不出自包含的 task 就说明洞察不够 → 先派一个**探查节点**（可写报告版，见 5 工具表）把现状调查写进仓库 `docs/plans/xx.md`，后续任务分解和 task 撰写全部基于这份报告，而不是主 agent 亲读代码。即：信息源是「节点产出的文档」，不是「主 agent 的上下文」。
 
 ## 0.6 任务边界判断：同一执行续跑 vs 新建（2026-11-29 用户确立）
 
@@ -51,13 +65,20 @@ description: 动态编排 FlowX vibe coding 流水线完成大任务（触发词
 **每个任务必须由 git-worktree 节点开图（2026-11-29 用户确立）**：
 工作流首节点固定 `git-worktree`（action=create，repo=目标仓库），所有 vibe 节点
 `workdir: "{{ WT.path }}"` 整值绑定。**主仓库工作区永不被节点直接改**——串行任务也如此，
-多任务并发天然隔离。pi-vibe-coding 改的是 worktree 真实工作区，**重做=回滚+重跑**，回滚点由你维护：
+多任务并发天然隔离。pi-vibe-coding 改的是 worktree 真实工作区，**重做=回滚+重跑**，
+回滚点用「节点 task 的固定第 0 步」维护（git 写操作全部在节点里，你只读 log 查 sha）：
 
 - **开工**：图里放 WT 节点即可；不要在主仓库工作区手动 `checkout -b` 跑节点。
-- **每批节点派发前**（workflow run / execution continue 之前）：
-  `git -C <worktree路径> add -A && git -C <worktree路径> commit -m "ckpt: before <节点ID>" --allow-empty`
-  （worktree 路径从 WT 节点输出/执行数据里取）——任何节点跑砸都有干净回滚点。
-- **回滚重做**：`git -C <worktree路径> reset --hard <ckpt-sha>`，然后 `execution continue --from <节点>` 重跑。
+- **检查点（节点做，主 agent 不碰 git 写操作）**：两种形态任选：
+  - **结构化（推荐）**：实施节点前挂 `Ckpt` 节点（git-worktree@1.1.0+，`action=commit`、
+    `path: "{{ WT.path }}"`）——工作区有改动才提交（status=committed，message 留空默认
+    `ckpt: <节点ID>`），无改动幂等跳过（status=clean）并回显当前 HEAD；`{{ Ckpt.commit }}`
+    可被下游整值/内嵌绑定，检查点链画布可见；
+  - **轻量**：实施节点 task 固定第 0 步 `git add -A && git commit -m "ckpt: <节点ID>"`（零额外节点）。
+  检查点 sha 用只读的 `git -C <worktree> log --oneline` 或 Ckpt 节点输出查看。
+- **回滚重做**：改该节点 task，第 0 步写 `git reset --hard <ckpt-sha>`（sha 可写死，也可
+  内嵌上游输出 `git reset --hard {{ Ckpt2.commit }}`——参数文本内嵌绑定已真机实证；
+  顺带清掉上一轮失败残留），然后 `execution continue --from <节点>` 重跑——节点自己清场自己重做。
 - **交付合并**：验证通过后追加 `git-merge` 节点合回主仓库（见 4.5），不要手动 merge 主仓库。
 
 ## 2. 动态编排闭环（核心流程）
@@ -65,15 +86,16 @@ description: 动态编排 FlowX vibe coding 流水线完成大任务（触发词
 不要一次铺完整张图——**走一步看一步**：
 
 ```
-分解出第一批（1~3 个）子任务 → 建工作流只放这批 → run --follow
+分解出第一批（1~3 个）独立子任务（能并行就并行，见 3）→ 建工作流只放这批 → run --follow
   ↓
-评估：execution nodes --json 看 conclusion + 亲自跑轻量验证（测试/构建/diff）
+评估：execution nodes --json 看 conclusion；要跑测试/构建就派「验证节点」（见 5）；
+git diff --stat 只看改动概览——验证也不亲自跑
   ↓ 三种处置：
-  ├─ 达标 → 追加下一批节点（见 2.1）
-  ├─ 不达标但方向对 → 改该节点 task，原地重跑（见 2.2）
-  └─ 方向错了 → git 回滚 + 改路线（改节点/加节点/换分支），--from 重做
+  ├─ 达标 → 追加下一批节点（见 2.1，继续优先找并行机会）
+  ├─ 不达标但方向对 → 改该节点 task（第 0 步加回滚），原地重跑（见 2.2）
+  └─ 方向错了 → 回滚指令写进 task + 改路线（改节点/加节点/换分支），--from 重做
   ↓
-循环直到任务完成 → 汇总汇报（见 5）
+循环直到任务完成 → 汇总汇报（见 7）
 ```
 
 ### 2.1 追加节点（工作流演化）
@@ -92,28 +114,42 @@ flowx-studio execution continue --id <E> --file snap.yaml --follow
 ### 2.2 原地重做节点
 
 ```bash
-# failed/未运行节点：直接改快照里它的 params 后 continue --file 即重跑
-# 已成功但要重做：
-git -C <worktree路径> reset --hard <该节点前的 ckpt>
-flowx-studio execution continue --id <E> --from <节点ID> [--file 改配置] --follow
+# failed/未运行节点：改快照里它的 params，task 第 0 步加 `git reset --hard <ckpt-sha>`
+# （sha 来自只读 git log / 上游 Ckpt 节点输出，可内嵌 {{ Ckpt.commit }}），continue --file 即重跑
+# 已成功但要重做：同上（回滚到该节点检查点），然后：
+flowx-studio execution continue --id <E> --from <节点ID> --file snap.yaml --follow
 ```
 
 `--from` 会把该节点+全部下游重置重跑，上游 SUCCESS 输出复用。pi-vibe-coding 每次运行都是**全新会话**（无续聊），重做天然是 fresh 上下文。
 
-## 3. 任务分解原则
+## 3. 任务分解原则：并行优先（2026-11-29 用户要求）
 
-- **每批 1~3 个节点**，整局一般 2~8 个节点；不要一次把图铺满。
+拆任务的第一问不是「怎么串成一条链」，而是「**哪些子任务互相独立**」。独立的子任务
+一律放同层**并行**（引擎对同层无依赖节点自动并发执行）；**串行是例外**，要能说出理由
+（改同一批文件 / 下游 task 必须引用上游产物才能写）。
+
+- **优先识别的天然并行形态**：
+  1. **多路探查**：现状调查、依赖梳理、测试布局、报错溯源——各查各的、各写各的
+     `docs/plans/xx.md`，互不写同一文件，天然并行；
+  2. **契约先行 + 扇出实施**：方案节点先产出接口/文件契约文档，随后多个实施节点
+     并行改不同模块/目录，最后验证节点汇合（fan-out / fan-in，示例图见 4）；
+  3. **互不相关的修复/改造**：不同模块的 bug、文案、样式、脚本各归各节点并行。
+- **必须串行的判据**：改动同一批文件；下游要用上游的产物（接口代码/生成物/结论）。
+- **并发度 2~4 起步**：pi 进程各自独立但共享模型配额，报 429/限流就降并发（见 6）。
+- **并行写操作必须隔离**：每个写节点各配一个 git-worktree 节点（见 4）；
+  只读节点（探查/验证）可共用同一个 workdir，无需隔离。
+- **每批 1~3 个节点**（并行批次可到 3~4 个），整局一般 2~8 个节点；不要一次把图铺满。
 - 每个节点的 task 必须**自包含**（节点间 pi 上下文互不可见）：
   「背景：先读哪些文件了解现状 → 做什么 → 产出落到哪些文件 → 验收标准（怎么算完成）」
 - **上下文传递三级**（优先级从高到低）：
   1. **文件契约**：上游把计划/接口/结论写进仓库文件（如 `docs/plans/xx.md`），下游 task 里让它先读——最可靠；
-  2. `{{ 节点ID.conclusion }}` **整值**绑定到下游 task（workflow 模板不支持字符串内嵌，只能整个值替换）；
+  2. `{{ 节点ID.conclusion }}` 绑定到下游 task（推荐整值替换；当前引擎也支持在参数文本里
+     内嵌 `{{ 节点ID.字段 }}`（含静态校验），旧部署不生效时退回整值绑定）；
   3. workflow 级 `Param`：仅放多节点共用的全局常量（repo 路径等）。
-- 依赖关系用图边表达；无依赖的节点同层并行。
 
-## 4. 并行：多 worktree 天然支持
+## 4. 并行执行：多 worktree 隔离（默认形态）
 
-worktree 已是默认形态（见 1），并行只是图里放多个 WT 节点：
+worktree 已是默认形态（见 1），并行 = 图里放多个 WT 节点，写节点各绑各的 worktree：
 
 ```yaml
 Nodes:
@@ -129,7 +165,19 @@ Nodes:
         workdir: "{{ WT_A.path }}"            # 整值绑定
 ```
 
-- 只有**真正独立**的子任务才并行（改不同模块/目录）。
+**契约先行 + 扇出实施 + 汇合**的典型并行图（无依赖同层自动并发）：
+
+```
+[*] --> WT0 --> Plan --> MergePlan --> WT_A --> ImplA --> MergeA --> [*]
+                                --> WT_B --> ImplB --> MergeB --> [*]
+```
+（Plan 在共享 worktree WT0 里写契约文档并提交 → MergePlan 先合回主仓库 → WT_A/WT_B
+从新 HEAD 各开工作区并行实施 → 各自 Merge 汇合。先合并计划分支是因为新 worktree 从
+主仓库 HEAD 切出，契约文档不先合回就进不了并行分支。轻量场景可省掉 MergePlan，
+直接把 `{{ Plan.conclusion }}` 绑给下游传小契约。）
+
+- 只有**真正独立**的子任务才并行（改不同模块/目录）；拿不准就先探查/方案，再扇出。
+- 只读节点（探查/验证）共用同一个 workdir 即可，不需要人手一个 worktree。
 - 主仓库把 `.flowx/` 加入 `.gitignore`（worktree 落点在仓库内）。
 - 汇合：每个分支各接一个 `git-merge` 节点串联合回（见 4.5）；冲突走 4.5 的集成节点流程。
 - 不合并的废弃分支：`git-worktree action=remove`（需要时 `delete_branch=1`）回收。
@@ -150,17 +198,23 @@ Nodes:
 
 | 角色 | tools / exclude_tools |
 |---|---|
-| 探查/评审/写方案 | `tools: read,grep,find,ls,web_search,web_fetch`（天然禁写） |
+| 纯探查（结论只进 conclusion，不落盘） | `tools: read,grep,find,ls,web_search,web_fetch`（天然禁写） |
+| 探查并写报告 / 写方案 | `tools: read,grep,find,ls,write,web_search,web_fetch`（无 bash/edit：能新建报告文件，不能改既有代码、不能跑命令） |
+| **验证节点** | `tools: read,bash`（跑测试/构建/lint，把通过/失败 + 关键报错摘要写进 conclusion；无 edit/write 天然禁改） |
 | 实施节点 | 留空（默认全工具） |
 | 禁联网 | `exclude_tools: web_search,web_fetch` |
 | 禁 MCP | `exclude_tools: mcp__*` |
 
 注意：纯名字的 `tools` 是**白名单替换**默认集（read/bash/edit/write），不给 bash 就不能跑命令；`+name/-name` 形式才是增减。
 
+验证节点 workdir 绑要验的 worktree（`{{ WT.path }}`），在合并前把关；整体验收可另派一个
+对主仓库跑的验证节点（Merge 之后）。检查点/整理提交用 git-worktree `action=commit` 节点；
+批量回滚等其它 git 写操作派 `tools: bash` 的节点，不要自己动手。
+
 ## 6. 执行监控与失败处理
 
 - `workflow run --follow` 跟随；节点级日志：`execution logs --id <E> --node <节点ID>`。
-- 节点失败：先看日志与 conclusion，判断是任务描述不清（改 task 重跑）还是环境/依赖问题（先修环境再重跑）。
+- 节点失败：先看日志与 conclusion，判断是任务描述不清（改 task 重跑）还是环境/依赖问题（修环境也是任务，同样派节点做——装依赖、改配置都交给它；只有 flowx-studio server / 本机编排基建才由你处理）。
 - 节点超时默认 48h，可在 params 里用 `timeout` 收紧（如 `"3600"`）。
 - 同机多 vibe 节点并行时 pi 进程各自独立，但共享模型配额——报错 429/限流就把并行改串行。
 
@@ -175,15 +229,23 @@ Name: vibe-<任务简名>
 Graph: |
   stateDiagram-v2
     [*] --> WT
-    WT --> Impl
+    WT --> Ckpt
+    Ckpt --> Impl
     Impl --> [*]
 Nodes:
   WT:
     name: 工作区
     config:
-      nodeRef: git-worktree@1.0.0
+      nodeRef: git-worktree@1.1.0
       params:
         repo: /path/to/repo
+  Ckpt:
+    name: 检查点
+    config:
+      nodeRef: git-worktree@1.1.0
+      params:
+        action: commit
+        path: "{{ WT.path }}"
   Impl:
     name: 实施
     config:
