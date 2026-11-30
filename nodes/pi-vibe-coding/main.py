@@ -224,7 +224,10 @@ class State:
         self._next_i = 0
         self.busy = False
         self.finished = False   # agent_settled 自动完成
-        self.error = None       # pi 崩溃/超时原因
+        self.error = None       # pi 崩溃/超时原因（终止性错误）
+        self.warnings = []      # 瞬时错误已恢复的警告（success 时追加，不判失败）
+        self.last_error_i = -1  # 最近一次 pi 错误回合的 transcript 序号
+        self.last_success_i = -1  # 最近一次成功助手回复（非空 text/tools）的序号
         self.turns = 0
         self.tool_calls = 0
         self.tool_log = []      # [{name, args, isError, ts}] 逐次调用日志
@@ -255,6 +258,7 @@ class State:
                 overflow = len(self.messages) - MAX_MESSAGES
                 self.messages = self.messages[overflow:]
                 self.dropped += overflow
+            return entry["i"]
 
     def add_tool_call(self, name, args, is_error):
         with self.lock:
@@ -277,6 +281,38 @@ class State:
             return "; ".join(
                 (f"{msg} ×{n}" if n > 1 else msg) for msg, n in self.pi_errors.items()
             )
+
+    def pi_error_total(self):
+        with self.lock:
+            return sum(self.pi_errors.values())
+
+    def mark_error(self, i):
+        """记录最近一次 pi 错误回合的 transcript 序号（序号单调递增，取 max 兜底）。"""
+        with self.lock:
+            if i > self.last_error_i:
+                self.last_error_i = i
+
+    def mark_success(self, i):
+        """记录最近一次成功助手回复（非空 text 或 tools）的 transcript 序号。"""
+        with self.lock:
+            if i > self.last_success_i:
+                self.last_success_i = i
+
+    def has_terminal_error(self):
+        """终止性错误：最后一个错误在最后一个成功回复之后（或从未有成功回复）。
+
+        429 配额耗尽/上下文超限等场景 pi 放弃后 settle，错误是回合末尾状态 → 失败；
+        瞬时网络错误（如 Connection error）后 pi 自动重试又产出成功回复 → 非终止。"""
+        with self.lock:
+            return self.last_error_i >= 0 and self.last_error_i > self.last_success_i
+
+    def transient_warning(self):
+        """瞬时错误已恢复的警告文案：去重消息拼接，总次数放前缀。"""
+        with self.lock:
+            total = sum(self.pi_errors.values())
+            msgs = list(self.pi_errors.keys())
+        body = "; ".join(msgs)
+        return f"⚠️ 运行中曾出现 {total} 次瞬时错误（已自动重试成功）：{body}"
 
     def tool_stats(self):
         """汇总工具调用：skills / mcp / builtin 三组（名称→次数），仅计数汇总。
@@ -312,6 +348,7 @@ class State:
                 "busy": self.busy,
                 "finished": self.finished,
                 "error": self.error,
+                "warnings": list(self.warnings),
                 "session_id": self.session_id,
                 "session_file": self.session_file,
                 "session_dir": os.path.dirname(self.session_file) if self.session_file else "",
@@ -467,18 +504,24 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 
 def maybe_auto_finish(state):
-    """agent_settled 后调用：pi 回合错误（如 429 配额耗尽后 pi 放弃）则判失败，
-    否则无条件自动完成节点（纯执行模式）。"""
+    """agent_settled 后调用：pi 回合错误分级判定。
+
+    - 终止性错误（错误后无任何成功助手回复，如 429 配额耗尽、上下文超限）→ 失败；
+    - 瞬时错误已恢复（错误后又出现成功回复）→ 成功 + 警告（不判失败）。
+    """
     if state.finished or state.error:
         return
-    summary = state.pi_error_summary()
-    if summary:
-        # settle 意味着 pi 不再自动重试：错误回合未被恢复，不能当成功
+    if state.has_terminal_error():
+        summary = state.pi_error_summary()
         state.error = f"pi 回合失败: {summary}"
         log_error(state.error)
     else:
-        log("pi 回合结束，自动完成节点")
         state.finished = True
+        if state.pi_errors:
+            warn = state.transient_warning()
+            state.warnings.append(warn)
+            log(warn)
+        log("pi 回合结束，自动完成节点")
     AUTO_FINISH_EVENT.set()
 
 
@@ -559,12 +602,19 @@ def handle_event(state, ev):
             if prov and mid:
                 with state.lock:
                     state.model_actual = f"{prov}/{mid}"
-            # pi 错误回合（如 429 配额耗尽）不能被判成功：先累计，settle 时统一判失败
+            # pi 错误回合（如 429 配额耗尽）先累计去重；收尾时按「错误后是否有
+            # 成功回复」分级：终止性→失败，已恢复→成功+警告（见 maybe_auto_finish）
             err = pi_error_of(msg)
+            text = text_of_content(content)
+            tools = tool_calls_of(content)
             if err:
                 state.note_pi_error(err)
                 log_error(f"pi 回合错误: {err}")
-            state.add("assistant", text_of_content(content), tools=tool_calls_of(content))
+            i = state.add("assistant", text, tools=tools)
+            if err:
+                state.mark_error(i)
+            elif text.strip() or tools:
+                state.mark_success(i)
 
 
 def transcript_file_path(state):
@@ -604,11 +654,15 @@ def emit_outputs(state, status):
         dropped = state.dropped
         model_actual = state.model_actual
     conclusion = state.conclusion()
-    # pi 错误回合摘要必须出现在 conclusion（流水线靠它看到失败原因，不得吞掉）
+    # 终止性 pi 错误回合摘要必须出现在 conclusion（流水线靠它看到失败原因，不得吞掉）；
+    # 瞬时错误已恢复不在此列（success 时改为追加警告，见下）。
     err_summary = state.pi_error_summary()
-    if err_summary:
+    if err_summary and status != "success":
         conclusion = (f"pi 回合失败: {err_summary}\n\n{conclusion}" if conclusion
                       else f"pi 回合失败: {err_summary}")
+    if status == "success" and state.warnings:
+        warning = "\n".join(state.warnings)
+        conclusion = f"{conclusion}\n\n{warning}" if conclusion else warning
     transcript = json.dumps(msgs, ensure_ascii=False)
     while len(transcript) > OUT_CHARS and msgs:
         msgs = msgs[len(msgs) // 2:]

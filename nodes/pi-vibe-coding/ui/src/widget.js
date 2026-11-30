@@ -468,6 +468,53 @@ export default function mount(el, props) {
     return bridge && liveMessages.length ? liveMessages : []
   }
 
+  // 空助手条目判定：text 为空/空白 且 tools 为空/缺失——pi 在 API 报错时（如
+  // 429 配额耗尽）会产出这种无内容 assistant 条目，渲染成空白气泡毫无信息量，
+  // 聊天弹窗与迷你预览统一跳过。
+  function isEmptyAssistant(m) {
+    return m.role === 'assistant'
+      && !String(m.text || '').trim()
+      && !(Array.isArray(m.tools) && m.tools.length)
+  }
+
+  // 错误回合判定（错误可见性）：运行期用桥上报的 live.error（State.error，覆盖
+  // pi 回合失败 / 崩溃 / 超时），回放态用 outputs.status + conclusion 前缀。
+  // 返回 { has, text }；text 为可直接展示的摘要（例：pi 回合失败: 429 …）。
+  function errorInfo() {
+    const liveErr = (live && live.error) ? String(live.error).trim() : ''
+    if (liveErr) return { has: true, text: liveErr }
+    const o = cur.outputs || {}
+    const st = String(o.status || '').toLowerCase()
+    if (st !== 'error' && st !== 'timeout' && st !== 'failed') return { has: false, text: '' }
+    const concl = String(o.conclusion || o.summary || '').trim()
+    const PREFIX = 'pi 回合失败:'
+    if (concl.startsWith(PREFIX)) {
+      const summary = concl.slice(PREFIX.length).trim().split('\n')[0].trim()
+      return { has: true, text: summary ? `${PREFIX} ${summary}` : 'pi 回合失败' }
+    }
+    return { has: true, text: 'pi 回合失败' }
+  }
+
+  // 错误提示条：红色调单行可折行，渲染在聊天弹窗消息列表顶部
+  function errorBanner(text) {
+    const bar = document.createElement('div')
+    bar.style.cssText = [
+      'background:rgba(251,113,133,0.12)',
+      'border:1px solid rgba(251,113,133,0.4)',
+      'border-left:3px solid var(--status-error, #fb7185)',
+      'border-radius:6px',
+      'padding:6px 10px',
+      'font-size:11px',
+      'line-height:1.5',
+      'word-break:break-word',
+      'white-space:pre-wrap',
+      'color:var(--status-error, #fb7185)',
+      'flex-shrink:0',
+    ].join(';')
+    bar.textContent = `⚠️ ${text}`
+    return bar
+  }
+
   function info() {
     const o = cur.outputs || {}
     return {
@@ -747,12 +794,13 @@ export default function mount(el, props) {
     miniHint.style.whiteSpace = 'nowrap'
     miniHint.onclick = recordPath ? (e) => e.stopPropagation() : null
     for (const m of recent) {
+      if (isEmptyAssistant(m)) continue
       if (m.role === 'user') {
         miniMsgs.append(miniBubble(m.text || '', 'flex-end', 'rgba(37,99,235,0.35)'))
       } else if (m.role === 'assistant') {
         const toolNames = (m.tools || []).map((t) => `🔧${t.name}`).join(' ')
         const text = (m.text || '') + (toolNames ? `${m.text ? '\n' : ''}${toolNames}` : '')
-        miniMsgs.append(miniBubble(text || '[工具调用]', 'flex-start', 'var(--nw-btn-bg, rgba(255,255,255,0.07))'))
+        miniMsgs.append(miniBubble(text, 'flex-start', 'var(--nw-btn-bg, rgba(255,255,255,0.07))'))
       } else if (m.role === 'tool') {
         miniMsgs.append(miniBubble(`${m.isError ? '✗' : '✓'} ${m.name || 'tool'}`, 'flex-start', 'var(--nw-surface, rgba(255,255,255,0.04))'))
       }
@@ -1058,6 +1106,10 @@ export default function mount(el, props) {
     const nearBottom = msgListEl.scrollHeight - msgListEl.scrollTop - msgListEl.clientHeight < 80
     msgListEl.textContent = ''
 
+    // 错误可见性：错误回合在消息列表顶部先渲染一条错误提示条，避免用户只看到空白
+    const err = errorInfo()
+    if (err.has) msgListEl.append(errorBanner(err.text))
+
     const msgs = messages()
     if (!msgs.length) {
       if (cur.status === 'running') {
@@ -1072,6 +1124,7 @@ export default function mount(el, props) {
     }
 
     for (const m of msgs) {
+      if (isEmptyAssistant(m)) continue
       if (m.role === 'user') {
         msgListEl.append(bubble(renderMarkdown(m.text || ''), 'flex-end', 'rgba(37,99,235,0.35)'))
       } else if (m.role === 'assistant') {
