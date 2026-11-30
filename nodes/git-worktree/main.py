@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """git-worktree 节点：为 vibe coding 流水线创建/回收 git worktree 隔离工作区，
-并对指定工作区做结构化检查点提交（commit）。
+并对指定工作区做结构化检查点提交（commit）与回滚（rollback）。
 
 用途：并行的 pi-vibe-coding 节点共用同一工作树会互相干扰（并发改同一批文件），
 本节点给每个分支出独立 worktree，把「并行隔离」变成图结构；commit 动作把
@@ -9,18 +9,26 @@
 
 环境变量（flowx.json env 注入，WORKTREE_* 优先，兼容 FLOWX_PARAM_*；
 不做裸名回退——裸 PATH/HOME 会撞系统环境变量）：
-  WORKTREE_REPO           主 git 仓库路径（create/remove 必填；commit 不需要）
-  WORKTREE_ACTION         create（默认）/ remove / commit
+  WORKTREE_REPO           主 git 仓库路径（create/remove 必填；commit/rollback 不需要）
+  WORKTREE_ACTION         create（默认）/ remove / commit / rollback
   WORKTREE_BRANCH         分支名，默认 flowx/<FLOWX_WORKFLOW_ID>/<FLOWX_NODE_ID>
-  WORKTREE_PATH           落点（create/remove）；commit 时 = 要提交的工作区路径（必填，
-                          通常整值绑定上游 WT 节点的 {{ WT.path }}）
+  WORKTREE_PATH           落点（create/remove）；commit/rollback 时 = 目标工作区路径
+                          （必填，通常整值绑定上游 WT 节点的 {{ WT.path }}）
   WORKTREE_DELETE_BRANCH  remove 时是否同时删分支，默认 0
   WORKTREE_MESSAGE        commit 时的提交信息，留空默认 "ckpt: <FLOWX_NODE_ID>"
+  WORKTREE_TARGET         rollback 时的目标 commit sha（可绑 {{ Ckpt.commit }}）
 
 commit 语义（检查点）：
-  - 工作区有改动（含 untracked）→ git add -A && git commit -m <message>，status=committed；
+  - 工作区有改动（含 untracked，但排除 .pi-vibe 会话目录）→ git add -A && git commit，
+    status=committed；
   - 无改动 → 幂等跳过提交，status=clean，commit 回显当前 HEAD sha——
     回滚 reset --hard 到它效果一致（工作区本来就干净）。
+
+rollback 语义（回滚到检查点，幂等）：
+  - 校验 target 是合法 commit（手误 sha 直接报错，不静默失败）；
+  - git reset --hard <target> + git clean -fd 清未跟踪的失败残留
+    （-e .pi-vibe 排除 pi 会话目录，保留终端接管与审计）；
+  - status=rolled-back，commit 回显回滚后的 HEAD。
 """
 import json
 import os
@@ -83,14 +91,22 @@ def is_git_repo(path):
             and git(path, "rev-parse", "--git-dir", check=False).returncode == 0)
 
 
+def worktree_dirty(path):
+    """工作区是否有需检查点的改动（.pi-vibe 会话目录是运行时状态，不算脏）。"""
+    out = git(path, "status", "--porcelain", "--", ".", ":!.pi-vibe").stdout
+    return bool(out.strip())
+
+
 def do_commit(path, message):
-    """检查点提交：有改动才提交（幂等），返回 (branch, commit, status)。"""
+    """检查点提交：有改动才提交（幂等，排除 .pi-vibe），返回 (branch, commit, status)。"""
     branch = git(path, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if not message:
         node_id = os.environ.get("FLOWX_NODE_ID", "") or "flowx"
         message = f"ckpt: {node_id}"
-    if git(path, "status", "--porcelain").stdout.strip():
-        git(path, "add", "-A")
+    if worktree_dirty(path):
+        # 排除 .pi-vibe：pi 会话/审计目录是运行时状态不是交付物，
+        # 吞进检查点会污染提交内容且让脏判定永远为真（exec 2150 实锤）
+        git(path, "add", "-A", "--", ".", ":!.pi-vibe")
         git(path, "commit", "-m", message)
         status = "committed"
         log(f"已提交检查点: {message}")
@@ -102,27 +118,51 @@ def do_commit(path, message):
     return branch, commit, status
 
 
+def do_rollback(path, target):
+    """回滚到检查点：reset --hard + 清未跟踪残留（保留 .pi-vibe 会话），幂等。
+
+    clean -e .pi-vibe：pi-vibe-coding 的会话/状态目录是 untracked 的，
+    回滚清场时保留它（终端接管 resume_command 与审计仍可用；
+    pi 1.2.0 起每次运行全新会话，保留旧会话无副作用）。
+    """
+    if git(path, "rev-parse", "--verify", "--quiet",
+           f"{target}^{{commit}}", check=False).returncode != 0:
+        raise RuntimeError(f"回滚目标不是合法 commit: {target}")
+    git(path, "reset", "--hard", target)
+    git(path, "clean", "-fd", "-e", ".pi-vibe")
+    branch = git(path, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    commit = git(path, "rev-parse", "HEAD").stdout.strip()
+    log(f"已回滚: {branch} -> {commit} (target={target})")
+    return branch, commit, "rolled-back"
+
+
 def main():
     action = (param("action") or "create").strip()
     branch = param("branch").strip()
     path = param("path").strip()
     delete_branch = param("delete_branch", "0").strip() == "1"
     message = param("message").strip()
-
-    if action not in ("create", "remove", "commit"):
-        log_error(f"未知 action: {action}（支持 create/remove/commit）")
+    if action not in ("create", "remove", "commit", "rollback"):
+        log_error(f"未知 action: {action}（支持 create/remove/commit/rollback）")
         sys.exit(1)
 
-    if action == "commit":
-        # commit 只作用于 path 指定的工作区（它是独立 git 工作树，不需要 repo）。
+    if action in ("commit", "rollback"):
+        # commit/rollback 只作用于 path 指定的工作区（它是独立 git 工作树，不需要 repo）。
         if not path:
-            log_error("action=commit 需要 path（要提交的 worktree 路径，可绑 {{ WT.path }}）")
+            log_error(f"action={action} 需要 path（目标 worktree 路径，可绑 {{{{ WT.path }}}}")
             sys.exit(1)
         path = os.path.abspath(os.path.expanduser(path))
         if not is_git_repo(path):
             log_error(f"不是 git 仓库: {path}")
             sys.exit(1)
-        branch, commit, status = do_commit(path, message)
+        if action == "commit":
+            branch, commit, status = do_commit(path, message)
+        else:
+            target = param("target").strip()
+            if not target:
+                log_error("action=rollback 需要 target（回滚目标 commit sha，可绑 {{ Ckpt.commit }}）")
+                sys.exit(1)
+            branch, commit, status = do_rollback(path, target)
         emit(path, branch, commit, status)
         return
 
