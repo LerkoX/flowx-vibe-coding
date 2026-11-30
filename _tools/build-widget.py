@@ -43,7 +43,9 @@ def main():
         print(__doc__)
         sys.exit(1)
     if args == ["--all"]:
-        dirs = sorted(p.parent.parent for p in ROOT.glob("*/ui/widget-def.js"))
+        # 本仓节点在 nodes/ 子目录（节点仓在顶层）：两种布局都扫
+        dirs = sorted(p.parent.parent for p in list(ROOT.glob("*/ui/widget-def.js"))
+                      + list(ROOT.glob("nodes/*/ui/widget-def.js")))
     else:
         dirs = [pathlib.Path(a) if pathlib.Path(a).is_absolute()
                 else ROOT / a for a in args]

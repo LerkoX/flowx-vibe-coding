@@ -104,6 +104,11 @@ const module = { exports: {} }; const exports = module.exports;
  *  - 结论区：pi 的最终结论直接渲染在卡片上（Markdown，有结论才出现）
  *  - 详情弹窗：技能与工具统计区 + 完整对话气泡（Markdown 完整渲染：marked GFM + DOMPurify 防 XSS）
  *  - 纯执行模式：无任何输入交互（不能发消息/提问/完成/中止），pi 回合结束自动置成功
+
+ 主题：深色硬编码已按浅色主题适配方案（widget-light-theme-audit ③.4 D 类）语义化为
+ var(--nw-* / --status-*，深色原值兜底)——兜底值=原值，旧 Studio 与深色模式观感零变化；
+ accent 色（indigo/琥珀/青/绿结论区）与影院遮罩（全屏 rgba(0,0,0,x) + #0f172a 深面板）
+ 为功能性深色，刻意保留不动。
  *
  * 数据通道：节点运行期间，入口脚本在本机起只读 HTTP 桥并在执行日志打印
  *   VIBE_BRIDGE url=http://127.0.0.1:<port> token=<token>
@@ -113,11 +118,11 @@ const module = { exports: {} }; const exports = module.exports;
  */
 
 const STATUS_META = {
-  running: { color: '#facc15', label: '运行中' },
-  success: { color: '#34d399', label: '成功' },
-  failed: { color: '#fb7185', label: '失败' },
-  skipped: { color: '#475569', label: '跳过' },
-  idle: { color: '#64748b', label: '空闲' },
+  running: { color: 'var(--status-running, #facc15)', label: '运行中' },
+  success: { color: 'var(--status-success, #34d399)', label: '成功' },
+  failed: { color: 'var(--status-error, #fb7185)', label: '失败' },
+  skipped: { color: 'var(--status-skipped, #475569)', label: '跳过' },
+  idle: { color: 'var(--status-idle, #64748b)', label: '空闲' },
 }
 
 const BRIDGE_RE = /VIBE_BRIDGE\s+url=(\S+)\s+token=(\S+)/
@@ -133,19 +138,19 @@ const WIDGET_CSS = `
 .vibe-md h1{font-size:16px}.vibe-md h2{font-size:14px}.vibe-md h3{font-size:13px}
 .vibe-md h4,.vibe-md h5,.vibe-md h6{font-size:12px}
 .vibe-md p{margin:4px 0}
-.vibe-md pre{background:rgba(0,0,0,0.35);border-radius:7px;padding:8px 10px;margin:5px 0;overflow:auto;white-space:pre-wrap;word-break:break-all;color:rgba(255,255,255,0.85)}
+.vibe-md pre{background:var(--nw-canvas-bg, rgba(0,0,0,0.35));border-radius:7px;padding:8px 10px;margin:5px 0;overflow:auto;white-space:pre-wrap;word-break:break-all;color:var(--nw-text, rgba(255,255,255,0.85))}
 .vibe-md code{font-family:ui-monospace,Menlo,monospace;font-size:0.92em}
-.vibe-md :not(pre)>code{background:rgba(0,0,0,0.3);border-radius:4px;padding:1px 5px}
+.vibe-md :not(pre)>code{background:var(--nw-media-bg, rgba(0,0,0,0.3));border-radius:4px;padding:1px 5px}
 .vibe-md ul,.vibe-md ol{margin:4px 0;padding-left:20px}
 .vibe-md li{margin:2px 0}
 .vibe-md li>ul,.vibe-md li>ol{margin:1px 0}
 .vibe-md li input[type=checkbox]{margin:0 5px 0 -14px;vertical-align:middle}
-.vibe-md blockquote{border-left:2px solid rgba(255,255,255,0.25);padding:1px 0 1px 9px;margin:5px 0;color:rgba(255,255,255,0.65)}
+.vibe-md blockquote{border-left:2px solid var(--nw-border, rgba(255,255,255,0.25));padding:1px 0 1px 9px;margin:5px 0;color:var(--nw-text-dim, rgba(255,255,255,0.65))}
 .vibe-md a{color:#60a5fa;text-decoration:underline}
-.vibe-md hr{border:none;border-top:1px solid rgba(255,255,255,0.12);margin:7px 0}
+.vibe-md hr{border:none;border-top:1px solid var(--nw-border, rgba(255,255,255,0.12));margin:7px 0}
 .vibe-md table{border-collapse:collapse;margin:6px 0;font-size:0.92em}
-.vibe-md th,.vibe-md td{border:1px solid rgba(255,255,255,0.18);padding:3px 8px}
-.vibe-md th{background:rgba(255,255,255,0.06)}
+.vibe-md th,.vibe-md td{border:1px solid var(--nw-border, rgba(255,255,255,0.18));padding:3px 8px}
+.vibe-md th{background:var(--nw-input-bg, rgba(255,255,255,0.06))}
 .vibe-md img{max-width:100%;border-radius:6px}
 .vibe-md del{opacity:0.6}
 .vibe-md summary{cursor:pointer}
@@ -169,13 +174,13 @@ export default function mount(el, props) {
 
   el.style.cssText = [
     'font-family: system-ui, sans-serif',
-    'background: rgba(255,255,255,0.04)',
-    'border: 1px solid rgba(255,255,255,0.08)',
+    'background: var(--nw-surface, rgba(255,255,255,0.04))',
+    'border: 1px solid var(--nw-border, rgba(255,255,255,0.08))',
     'border-radius: 12px',
     'padding: 10px 12px',
     'font-size: 11px',
     'line-height: 1.6',
-    'color: rgba(255,255,255,0.85)',
+    'color: var(--nw-text, rgba(255,255,255,0.85))',
     'overflow: hidden',
     'box-sizing: border-box',
     // 高度跟随外壳：固定高度模式（ui.height>0）填满；自适应模式（ui.height=0）由内容撑开
@@ -199,9 +204,9 @@ export default function mount(el, props) {
 
   const LIGHT_OFF = '#475569'
   const LIGHTS = [
-    { key: 'red', color: '#fb7185' },
-    { key: 'yellow', color: '#facc15' },
-    { key: 'green', color: '#34d399' },
+    { key: 'red', color: 'var(--status-error, #fb7185)' },
+    { key: 'yellow', color: 'var(--status-running, #facc15)' },
+    { key: 'green', color: 'var(--status-success, #34d399)' },
   ]
   const lightEls = LIGHTS.map((l) => {
     const s = document.createElement('span')
@@ -211,7 +216,7 @@ export default function mount(el, props) {
   })
 
   const statusLabel = document.createElement('span')
-  statusLabel.style.cssText = 'color:rgba(255,255,255,0.4);margin-left:auto;font-size:10px'
+  statusLabel.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.4));margin-left:auto;font-size:10px'
 
   header.append(...lightEls.map((l) => l.el), statusLabel)
 
@@ -333,22 +338,22 @@ export default function mount(el, props) {
     const dialog = document.createElement('div')
     dialog.style.cssText = [
       'width:min(680px,92vw)', 'max-height:min(560px,86vh)', 'background:#0f172a',
-      'border:1px solid rgba(255,255,255,0.12)', 'border-radius:14px',
+      'border:1px solid var(--nw-border, rgba(255,255,255,0.12))', 'border-radius:14px',
       'display:flex', 'flex-direction:column', 'overflow:hidden',
-      'font-family:system-ui,sans-serif', 'color:rgba(255,255,255,0.85)', 'font-size:12px',
+      'font-family:system-ui,sans-serif', 'color:var(--nw-text, rgba(255,255,255,0.85))', 'font-size:12px',
       'box-shadow:0 20px 60px rgba(0,0,0,0.5)',
     ].join(';')
 
     const head = document.createElement('div')
     head.style.cssText = [
-      'padding:10px 14px', 'border-bottom:1px solid rgba(255,255,255,0.08)',
+      'padding:10px 14px', 'border-bottom:1px solid var(--nw-border, rgba(255,255,255,0.08))',
       'display:flex', 'align-items:center', 'gap:8px', 'flex-shrink:0',
     ].join(';')
     const title = document.createElement('strong')
     title.textContent = canEdit ? '编辑任务' : '任务详情'
     title.style.fontSize = '13px'
     const srcCap = document.createElement('span')
-    srcCap.style.cssText = 'color:rgba(255,255,255,0.4);font-size:10px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'
+    srcCap.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.4));font-size:10px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'
     srcCap.textContent = captionOf('task', '任务').text
     const closeBtn = document.createElement('button')
     closeBtn.textContent = '✕'
@@ -361,11 +366,11 @@ export default function mount(el, props) {
 
     const foot = document.createElement('div')
     foot.style.cssText = [
-      'padding:9px 14px', 'border-top:1px solid rgba(255,255,255,0.08)',
+      'padding:9px 14px', 'border-top:1px solid var(--nw-border, rgba(255,255,255,0.08))',
       'display:flex', 'align-items:center', 'gap:8px', 'flex-shrink:0',
     ].join(';')
     const hint = document.createElement('span')
-    hint.style.cssText = 'color:rgba(255,255,255,0.35);font-size:10px;flex:1;line-height:1.5'
+    hint.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.35));font-size:10px;flex:1;line-height:1.5'
 
     if (canEdit) {
       const ta = document.createElement('textarea')
@@ -374,9 +379,9 @@ export default function mount(el, props) {
       ta.spellcheck = false
       ta.placeholder = '任务描述（支持 Markdown）…\n参数绑定：{{ Param.xxx }} 或 {{ 节点.字段 }}'
       ta.style.cssText = [
-        'width:100%', 'box-sizing:border-box', 'background:rgba(255,255,255,0.06)',
-        'border:1px solid rgba(255,255,255,0.15)', 'border-radius:8px',
-        'color:rgba(255,255,255,0.9)', 'font-size:12px', 'padding:8px 10px',
+        'width:100%', 'box-sizing:border-box', 'background:var(--nw-input-bg, rgba(255,255,255,0.06))',
+        'border:1px solid var(--nw-input-border, rgba(255,255,255,0.15))', 'border-radius:8px',
+        'color:var(--nw-text-strong, rgba(255,255,255,0.9))', 'font-size:12px', 'padding:8px 10px',
         'resize:vertical', 'outline:none', 'font-family:ui-monospace,Menlo,monospace',
         'line-height:1.6', 'min-height:200px',
       ].join(';')
@@ -397,7 +402,7 @@ export default function mount(el, props) {
       const val = paramValue('task')
       if (val.trim()) view.append(renderMarkdown(val))
       else {
-        view.style.cssText = 'color:rgba(255,255,255,0.35)'
+        view.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.35))'
         view.textContent = '（未设置任务）'
       }
       body.append(view)
@@ -425,7 +430,7 @@ export default function mount(el, props) {
   /* ------- 运行时信息（分支/会话，有数据才显示） ------- */
 
   const infoBox = document.createElement('div')
-  infoBox.style.cssText = 'color:rgba(255,255,255,0.5);display:flex;flex-direction:column;gap:1px'
+  infoBox.style.cssText = 'color:var(--nw-text-dim, rgba(255,255,255,0.5));display:flex;flex-direction:column;gap:1px'
 
   const branchLine = document.createElement('div')
   const sessionLine = document.createElement('div')
@@ -436,8 +441,8 @@ export default function mount(el, props) {
   copyBtn.textContent = '复制恢复命令'
   copyBtn.title = '复制 pi 终端恢复会话命令'
   copyBtn.style.cssText = [
-    'background:rgba(255,255,255,0.08)', 'border:none', 'border-radius:4px',
-    'color:rgba(255,255,255,0.6)', 'font-size:9px', 'padding:1px 5px',
+    'background:var(--nw-btn-bg, rgba(255,255,255,0.08))', 'border:none', 'border-radius:4px',
+    'color:var(--nw-text-dim, rgba(255,255,255,0.6))', 'font-size:9px', 'padding:1px 5px',
     'cursor:pointer', 'flex-shrink:0',
   ].join(';')
   copyBtn.onclick = (e) => {
@@ -456,14 +461,14 @@ export default function mount(el, props) {
 
   const mini = document.createElement('div')
   mini.style.cssText = [
-    'background:rgba(255,255,255,0.05)', 'border:1px solid rgba(255,255,255,0.08)',
+    'background:var(--nw-surface, rgba(255,255,255,0.05))', 'border:1px solid var(--nw-border, rgba(255,255,255,0.08))',
     'border-radius:8px', 'padding:6px', 'cursor:pointer', 'flex:1',
     'overflow:hidden', 'min-height:60px', 'display:flex', 'flex-direction:column', 'gap:4px',
   ].join(';')
   const miniMsgs = document.createElement('div')
   miniMsgs.style.cssText = 'flex:1;overflow:hidden;display:flex;flex-direction:column;gap:4px;justify-content:flex-end'
   const miniHint = document.createElement('div')
-  miniHint.style.cssText = 'text-align:center;color:rgba(255,255,255,0.3);font-size:9px;flex-shrink:0'
+  miniHint.style.cssText = 'text-align:center;color:var(--nw-text-faint, rgba(255,255,255,0.3));font-size:9px;flex-shrink:0'
   miniHint.textContent = '💬 点击打开对话窗口'
   mini.append(miniMsgs, miniHint)
   mini.onclick = () => openModal()
@@ -487,7 +492,7 @@ export default function mount(el, props) {
   chipsLine.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px'
 
   const statsLine = document.createElement('div')
-  statsLine.style.cssText = 'color:rgba(255,255,255,0.3);font-size:10px'
+  statsLine.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.3));font-size:10px'
 
   el.append(header, conclBox, paramsBox, infoBox, mini, chipsLine, statsLine)
 
@@ -677,7 +682,7 @@ export default function mount(el, props) {
     const c = document.createElement('span')
     c.style.cssText = [
       `background:${color}`, 'border-radius:5px', 'padding:1px 6px', 'font-size:9px',
-      'color:rgba(255,255,255,0.85)', 'white-space:nowrap', 'flex-shrink:0',
+      'color:var(--nw-text, rgba(255,255,255,0.85))', 'white-space:nowrap', 'flex-shrink:0',
     ].join(';')
     c.textContent = text
     if (title) c.title = title
@@ -697,7 +702,7 @@ export default function mount(el, props) {
     }
     if (showBuiltin) {
       for (const [name, n] of Object.entries(builtin)) {
-        container.append(chip(`🛠 ${name}${n > 1 ? ` ×${n}` : ''}`, 'rgba(255,255,255,0.08)', '内置工具'))
+        container.append(chip(`🛠 ${name}${n > 1 ? ` ×${n}` : ''}`, 'var(--nw-btn-bg, rgba(255,255,255,0.08))', '内置工具'))
       }
     }
   }
@@ -744,7 +749,7 @@ export default function mount(el, props) {
     const recent = msgs.slice(-4)
     if (!recent.length) {
       const empty = document.createElement('div')
-      empty.style.cssText = 'color:rgba(255,255,255,0.3);text-align:center;font-size:10px;margin:auto'
+      empty.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.3));text-align:center;font-size:10px;margin:auto'
       empty.textContent = cur.status === 'running' ? '等待 pi 响应…' : '暂无对话记录'
       miniMsgs.append(empty)
     }
@@ -754,9 +759,9 @@ export default function mount(el, props) {
       } else if (m.role === 'assistant') {
         const toolNames = (m.tools || []).map((t) => `🔧${t.name}`).join(' ')
         const text = (m.text || '') + (toolNames ? `${m.text ? '\n' : ''}${toolNames}` : '')
-        miniMsgs.append(miniBubble(text || '[工具调用]', 'flex-start', 'rgba(255,255,255,0.07)'))
+        miniMsgs.append(miniBubble(text || '[工具调用]', 'flex-start', 'var(--nw-btn-bg, rgba(255,255,255,0.07))'))
       } else if (m.role === 'tool') {
-        miniMsgs.append(miniBubble(`${m.isError ? '✗' : '✓'} ${m.name || 'tool'}`, 'flex-start', 'rgba(255,255,255,0.04)'))
+        miniMsgs.append(miniBubble(`${m.isError ? '✗' : '✓'} ${m.name || 'tool'}`, 'flex-start', 'var(--nw-surface, rgba(255,255,255,0.04))'))
       }
       // 其余 role（system 等）在预览中忽略
     }
@@ -785,16 +790,16 @@ export default function mount(el, props) {
     const dialog = document.createElement('div')
     dialog.style.cssText = [
       'width:min(760px,92vw)', 'height:min(600px,86vh)', 'background:#0f172a',
-      'border:1px solid rgba(255,255,255,0.12)', 'border-radius:14px',
+      'border:1px solid var(--nw-border, rgba(255,255,255,0.12))', 'border-radius:14px',
       'display:flex', 'flex-direction:column', 'overflow:hidden',
-      'font-family:system-ui,sans-serif', 'color:rgba(255,255,255,0.85)',
+      'font-family:system-ui,sans-serif', 'color:var(--nw-text, rgba(255,255,255,0.85))',
       'box-shadow:0 20px 60px rgba(0,0,0,0.5)',
     ].join(';')
 
     // 头部
     const head = document.createElement('div')
     head.style.cssText = [
-      'padding:10px 14px', 'border-bottom:1px solid rgba(255,255,255,0.08)',
+      'padding:10px 14px', 'border-bottom:1px solid var(--nw-border, rgba(255,255,255,0.08))',
       'display:flex', 'align-items:center', 'gap:8px', 'flex-shrink:0',
     ].join(';')
     const headDot = document.createElement('span')
@@ -804,7 +809,7 @@ export default function mount(el, props) {
     headTitle.textContent = 'Vibe Coding 执行详情'
     headTitle.style.fontSize = '13px'
     const headInfo = document.createElement('span')
-    headInfo.style.cssText = 'color:rgba(255,255,255,0.4);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1'
+    headInfo.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.4));font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1'
     const i0 = info()
     headInfo.textContent = `${i0.workdir}${i0.branch ? ' · ' + i0.branch : ''}${i0.sessionId ? ' · ' + i0.sessionId.slice(0, 8) + '…' : ''}`
     headInfo.title = `${i0.workdir} ${i0.sessionId}`
@@ -827,7 +832,7 @@ export default function mount(el, props) {
     // 结论 + 技能与工具统计面板
     modalMetaEl = document.createElement('div')
     modalMetaEl.style.cssText = [
-      'border-bottom:1px solid rgba(255,255,255,0.08)', 'padding:10px 14px',
+      'border-bottom:1px solid var(--nw-border, rgba(255,255,255,0.08))', 'padding:10px 14px',
       'display:flex', 'flex-direction:column', 'gap:8px', 'flex-shrink:0',
       'max-height:220px', 'overflow-y:auto',
     ].join(';')
@@ -872,8 +877,8 @@ export default function mount(el, props) {
 
   function btnStyle(bg) {
     return [
-      `background:${bg}`, 'border:1px solid rgba(255,255,255,0.12)', 'border-radius:6px',
-      'color:rgba(255,255,255,0.75)', 'font-size:11px', 'padding:4px 10px', 'cursor:pointer',
+      `background:${bg}`, 'border:1px solid var(--nw-border, rgba(255,255,255,0.12))', 'border-radius:6px',
+      'color:var(--nw-text, rgba(255,255,255,0.75))', 'font-size:11px', 'padding:4px 10px', 'cursor:pointer',
     ].join(';')
   }
 
@@ -939,7 +944,7 @@ export default function mount(el, props) {
     const msgs = messages()
     if (!msgs.length) {
       const empty = document.createElement('div')
-      empty.style.cssText = 'color:rgba(255,255,255,0.3);text-align:center;margin-top:40px;font-size:12px'
+      empty.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.3));text-align:center;margin-top:40px;font-size:12px'
       empty.textContent = '暂无对话记录'
       msgListEl.append(empty)
     }
@@ -953,8 +958,8 @@ export default function mount(el, props) {
         for (const t of m.tools || []) {
           const chip = document.createElement('div')
           chip.style.cssText = [
-            'margin-top:5px', 'font-size:10px', 'color:rgba(255,255,255,0.5)',
-            'background:rgba(255,255,255,0.06)', 'border-radius:5px', 'padding:2px 7px',
+            'margin-top:5px', 'font-size:10px', 'color:var(--nw-text-dim, rgba(255,255,255,0.5))',
+            'background:var(--nw-input-bg, rgba(255,255,255,0.06))', 'border-radius:5px', 'padding:2px 7px',
             'font-family:ui-monospace,monospace', 'overflow:hidden',
             'text-overflow:ellipsis', 'white-space:nowrap',
           ].join(';')
@@ -962,18 +967,18 @@ export default function mount(el, props) {
           chip.title = t.args || ''
           wrap.append(chip)
         }
-        msgListEl.append(bubble(wrap, 'flex-start', 'rgba(255,255,255,0.07)'))
+        msgListEl.append(bubble(wrap, 'flex-start', 'var(--nw-btn-bg, rgba(255,255,255,0.07))'))
       } else if (m.role === 'tool') {
         const det = document.createElement('details')
         det.style.cssText = 'max-width:82%;font-size:11px'
         const sum = document.createElement('summary')
-        sum.style.cssText = `cursor:pointer;color:${m.isError ? '#fb7185' : 'rgba(255,255,255,0.4)'};font-family:ui-monospace,monospace`
+        sum.style.cssText = `cursor:pointer;color:${m.isError ? 'var(--status-error, #fb7185)' : 'var(--nw-text-faint, rgba(255,255,255,0.4))'};font-family:ui-monospace,monospace`
         sum.textContent = `${m.isError ? '✗' : '✓'} ${m.name || 'tool'}`
         const body = document.createElement('pre')
         body.style.cssText = [
-          'margin:4px 0 0', 'padding:6px 8px', 'background:rgba(0,0,0,0.3)', 'border-radius:6px',
+          'margin:4px 0 0', 'padding:6px 8px', 'background:var(--nw-media-bg, rgba(0,0,0,0.3))', 'border-radius:6px',
           'font-size:10px', 'white-space:pre-wrap', 'word-break:break-all',
-          'color:rgba(255,255,255,0.55)', 'max-height:180px', 'overflow:auto',
+          'color:var(--nw-text-dim, rgba(255,255,255,0.55))', 'max-height:180px', 'overflow:auto',
         ].join(';')
         body.textContent = `${m.args ? m.args + '\n---\n' : ''}${m.text || ''}`
         det.append(sum, body)
@@ -983,7 +988,7 @@ export default function mount(el, props) {
         msgListEl.append(row)
       } else {
         const row = document.createElement('div')
-        row.style.cssText = 'text-align:center;color:rgba(255,255,255,0.35);font-size:10px'
+        row.style.cssText = 'text-align:center;color:var(--nw-text-faint, rgba(255,255,255,0.35));font-size:10px'
         row.textContent = m.text || ''
         msgListEl.append(row)
       }
