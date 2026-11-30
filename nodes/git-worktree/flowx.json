@@ -1,8 +1,8 @@
 {
   "name": "git-worktree",
   "displayName": "Git Worktree",
-  "description": "为 vibe coding 流水线创建/移除 git worktree 隔离工作区，或对指定工作区做检查点提交/回滚（仅 local 执行器）。create：从主仓库当前 HEAD 切出独立工作区（分支默认 flowx/<执行ID>/<节点ID>，落点默认 <repo>/.flowx/worktrees/<分支扁平化>），已存在则幂等复用；输出 path/branch/commit 供下游 pi-vibe-coding 节点的 workdir 整值绑定，实现并行分支互不干扰的结构性隔离。remove：git worktree remove --force 回收工作区，可选同时删除分支。commit：在 path 指定的工作区里 git add -A && git commit（检查点提交——vibe 编排纪律：主 agent 不碰 git 写操作，检查点全部走本节点）；无改动时幂等跳过并回显当前 HEAD sha。rollback：git reset --hard <target> + clean -fd 清失败残留（排除 .pi-vibe 会话目录，幂等，target 校验非法即报错）。⚠️ worktree 落在仓库内 .flowx/ 目录下，主仓库应把 .flowx/ 加入 .gitignore。",
-  "version": "1.2.0",
+  "description": "为 vibe coding 流水线创建/移除 git worktree 隔离工作区，或对指定工作区做检查点提交/回滚（仅 local 执行器）。create：从主仓库当前 HEAD 切出独立工作区（分支默认 flowx/<执行ID>/<节点ID>，落点默认 <repo>/.flowx/worktrees/<分支扁平化>），已存在则幂等复用；输出 path/branch/commit 供下游 pi-vibe-coding 节点的 workdir 整值绑定，实现并行分支互不干扰的结构性隔离。remove：git worktree remove --force 回收工作区，可选同时删除分支。commit：在 path 指定的工作区里 git add -A && git commit（检查点提交——vibe 编排纪律：主 agent 不碰 git 写操作，检查点全部走本节点；.pi-vibe 会话目录靠 .gitignore 天然排除，不用 pathspec 排除以免 git 报 ignored paths 错误）；无改动时幂等跳过并回显当前 HEAD sha。rollback：git reset --hard <target> + clean -fd 清失败残留（clean -e .pi-vibe 保留会话目录，幂等，target 校验非法即报错）。⚠️ worktree 落在仓库内 .flowx/ 目录下，主仓库应把 .flowx/ 加入 .gitignore。",
+  "version": "1.2.1",
   "author": "flowx-team",
   "tags": [
     "git",

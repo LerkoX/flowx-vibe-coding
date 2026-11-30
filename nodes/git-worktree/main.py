@@ -19,8 +19,9 @@
   WORKTREE_TARGET         rollback 时的目标 commit sha（可绑 {{ Ckpt.commit }}）
 
 commit 语义（检查点）：
-  - 工作区有改动（含 untracked，但排除 .pi-vibe 会话目录）→ git add -A && git commit，
-    status=committed；
+  - 工作区有改动（含 untracked；.pi-vibe 会话目录靠 .gitignore 天然排除，
+    不能用 pathspec 排除——git add 对被 ignore 的显式 pathspec 直接报错，
+    exec 2151 实锤）→ git add -A && git commit，status=committed；
   - 无改动 → 幂等跳过提交，status=clean，commit 回显当前 HEAD sha——
     回滚 reset --hard 到它效果一致（工作区本来就干净）。
 
@@ -92,8 +93,9 @@ def is_git_repo(path):
 
 
 def worktree_dirty(path):
-    """工作区是否有需检查点的改动（.pi-vibe 会话目录是运行时状态，不算脏）。"""
-    out = git(path, "status", "--porcelain", "--", ".", ":!.pi-vibe").stdout
+    """工作区是否有需检查点的改动（.pi-vibe 已被 .gitignore 忽略，
+    status 天然不显示它；与 add -A 同口径，不用 pathspec 排除）。"""
+    out = git(path, "status", "--porcelain").stdout
     return bool(out.strip())
 
 
@@ -104,9 +106,11 @@ def do_commit(path, message):
         node_id = os.environ.get("FLOWX_NODE_ID", "") or "flowx"
         message = f"ckpt: {node_id}"
     if worktree_dirty(path):
-        # 排除 .pi-vibe：pi 会话/审计目录是运行时状态不是交付物，
-        # 吞进检查点会污染提交内容且让脏判定永远为真（exec 2150 实锤）
-        git(path, "add", "-A", "--", ".", ":!.pi-vibe")
+        # .pi-vibe 靠 .gitignore 排除（vibe 仓库约定已 ignore）：不能用
+        # `:!` pathspec 排除——.pi-vibe 被 ignore 时 git add 对显式命中的
+        # pathspec 会报 "paths are ignored" 直接失败（exec 2151 实锤）；
+        # 也不要加 -f（会把会话目录吞进提交）。gitignore 本身就会跳过它。
+        git(path, "add", "-A")
         git(path, "commit", "-m", message)
         status = "committed"
         log(f"已提交检查点: {message}")

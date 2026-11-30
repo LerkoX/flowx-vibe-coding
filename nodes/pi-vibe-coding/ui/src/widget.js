@@ -12,11 +12,14 @@
  *    （弹窗内编辑原始绑定串/文本，保存写回 config.params）。带来源标注（⚡ 流水线参数
  *    显示真实值）。Studio 编辑态（含运行中）均可编辑——运行中修改写回流水线模板，
  *    仅影响下次运行；回放态（查看历史执行）onParamsChange 缺省 → 只读
- *  - 运行时信息：git 分支 / pi 会话 ID（一键复制终端恢复命令），有数据才显示
+ *  - 运行时信息：git 分支 / 实际模型（🧠 provider/id，get_state 上报；参数留空时标
+ *    「pi 默认 ·」前缀，未上报显示占位）/ pi 会话 ID（一键复制终端恢复命令）
  *  - 工具统计：skills / MCP 工具 / 内置工具 三组徽章（名称×次数）
  *  - 迷你聊天预览：微缩气泡显示最近 4 条消息 + 思考中实时指示，点击打开详情弹窗
  *  - 结论区：pi 的最终结论直接渲染在卡片上（Markdown，有结论才出现）
  *  - 详情弹窗：技能与工具统计区 + 完整对话气泡（Markdown 完整渲染：marked GFM + DOMPurify 防 XSS）
+ *  - 工具调用块：聊天流内单行摘要（✓/✗ 工具名 · 入参主字段 ⏱ 耗时 ▸），点击弹出
+ *    工具详情弹窗（入参 JSON 美化 + 输出纯文本，不入 marked；遮罩/✕/ESC 三种关闭）
  *  - 纯执行模式：无任何输入交互（不能发消息/提问/完成/中止），pi 回合结束自动置成功
 
  主题：深色硬编码已按浅色主题适配方案（widget-light-theme-audit ③.4 D 类）语义化为
@@ -27,8 +30,10 @@
  * 数据通道：节点运行期间，入口脚本在本机起只读 HTTP 桥并在执行日志打印
  *   VIBE_BRIDGE url=http://127.0.0.1:<port> token=<token>
  * 本组件通过 Studio 执行日志 API（同源 cookie 认证）解析该行获得桥地址，
- * 之后轮询桥接口 GET /state（transcript / tool_stats / conclusion）。
- * 节点非 running 时降级为只读模式（数据源为 outputs.transcript / outputs.tool_stats）。
+ * 之后轮询桥接口 GET /state（messages / tool_stats / conclusion）。
+ * 节点非 running 时降级为只读模式（数据源 outputs：conclusion / tool_stats /
+ * model / session_dir 等）。1.4.0 起 outputs 不再携带 transcript（防执行日志爆炸）：
+ * 实时聊天流仅运行期可见，回放态显示完整记录落盘路径的降级提示（结论区照旧）。
  */
 
 const STATUS_META = {
@@ -68,6 +73,8 @@ const WIDGET_CSS = `
 .vibe-md img{max-width:100%;border-radius:6px}
 .vibe-md del{opacity:0.6}
 .vibe-md summary{cursor:pointer}
+.vibe-tool-row{cursor:pointer;border-radius:6px;padding:2px 7px;transition:background .15s}
+.vibe-tool-row:hover{background:var(--nw-input-bg, rgba(255,255,255,0.08))}
 `
 
 export default function mount(el, props) {
@@ -78,6 +85,8 @@ export default function mount(el, props) {
   let liveMessages = []        // running 期间从桥增量累积的消息
   let modalEl = null
   let taskModalEl = null
+  let toolDetailEl = null    // 工具详情弹窗（z-index:10001，盖在聊天 9999 / 任务 10000 之上）
+  let toolDetailEsc = null   // 工具详情弹窗的 ESC 监听（关闭时必须移除）
   let msgListEl = null
   let modalMetaEl = null
   let pollTimer = null
@@ -347,6 +356,9 @@ export default function mount(el, props) {
   infoBox.style.cssText = 'color:var(--nw-text-dim, rgba(255,255,255,0.5));display:flex;flex-direction:column;gap:1px'
 
   const branchLine = document.createElement('div')
+  // 🧠 实际模型行（B）：始终显示——显式指定 / pi 默认 · 实际值 / 待上报占位
+  const modelLine = document.createElement('div')
+  modelLine.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap'
   const sessionLine = document.createElement('div')
   sessionLine.style.cssText = 'display:flex;align-items:center;gap:4px'
   const sessionText = document.createElement('span')
@@ -369,7 +381,7 @@ export default function mount(el, props) {
   }
   sessionLine.append(sessionText, copyBtn)
 
-  infoBox.append(branchLine, sessionLine)
+  infoBox.append(branchLine, modelLine, sessionLine)
 
   /* ------- 迷你聊天预览（最近 4 条，点击打开对话窗口） ------- */
 
@@ -417,16 +429,43 @@ export default function mount(el, props) {
     return (cur.outputs && cur.outputs.resume_command) || ''
   }
 
-  function outputMessages() {
-    try {
-      return JSON.parse((cur.outputs && cur.outputs.transcript) || '[]')
-    } catch {
-      return []
+  // 回放态降级提示用：完整对话记录的落盘路径（1.4.0 起 outputs 不再有 transcript，
+ // 实时聊天流仅运行期可见；桥离线后只能指路给文件）
+  function transcriptRecordPath() {
+    const o = cur.outputs || {}
+    return String(o.transcript_file || o.session_dir || '')
+  }
+
+  // 回放态降级提示（方案 A）：不再显示空聊天流，改为一条明确提示 +
+  // 落盘路径（等宽、可选中复制、过长省略；title 悬停看全文）
+  function transcriptNotice() {
+    const wrap = document.createElement('div')
+    wrap.style.cssText = 'text-align:center;margin-top:40px;font-size:12px;color:var(--nw-text-faint, rgba(255,255,255,0.35));padding:0 18px'
+    const line = document.createElement('div')
+    line.textContent = '💬 实时对话仅运行期可见；完整记录：'
+    wrap.append(line)
+    const path = transcriptRecordPath()
+    const p = document.createElement('div')
+    p.style.cssText = [
+      'margin-top:6px', 'font-family:ui-monospace,Menlo,monospace', 'font-size:11px',
+      'color:var(--nw-text-dim, rgba(255,255,255,0.55))', 'user-select:all', 'cursor:text',
+      'overflow:hidden', 'text-overflow:ellipsis', 'white-space:nowrap',
+    ].join(';')
+    if (path) {
+      p.textContent = path
+      p.title = path
+    } else {
+      p.style.fontStyle = 'italic'
+      p.textContent = '（本次运行未落盘：写盘失败或无会话记录）'
     }
+    wrap.append(p)
+    return wrap
   }
 
   function messages() {
-    return bridge && liveMessages.length ? liveMessages : outputMessages()
+    // 运行期（桥在线）数据源不变；回放态 outputs 无 transcript → 空列表，
+ // 由降级提示接管（renderMini / renderModalMessages）
+    return bridge && liveMessages.length ? liveMessages : []
   }
 
   function info() {
@@ -438,8 +477,27 @@ export default function mount(el, props) {
       task: (live && live.task) || o.summary || paramValue('task') || '',
       turns: live ? live.turns : (o.turns || '0'),
       toolCalls: live ? live.tool_calls : (o.tool_calls || '0'),
-      total: live ? live.total : outputMessages().length,
+      total: live ? live.total : null,   // 回放态不再知道消息条数（transcript 不在 outputs）
     }
+  }
+
+  // 实际模型展示（B）：live（桥）> outputs.model（回放）> 参数原值 > 待上报占位。
+  // 参数留空时 pi 用自己的默认解析（get_state 的 data.model 上报），标「pi 默认 ·」前缀。
+  function modelDisplay() {
+    const requested = (paramValue('model') || '').trim()
+    const actual = ((live && live.model_actual) || '').trim()
+    const outModel = String(((cur.outputs || {}).model) || '').trim()
+    const name = (live && live.model_name) || ''
+    if (actual) {
+      return { text: requested ? actual : `pi 默认 · ${actual}`, title: name || actual }
+    }
+    if (outModel) {
+      return { text: requested ? outModel : `pi 默认 · ${outModel}`, title: outModel }
+    }
+    if (requested) return { text: requested, title: '' }
+    if (cur.status === 'running') return { text: '模型待上报…', title: '' }
+    const hasExec = !!(cur.execution && cur.execution.id)
+    return { text: hasExec ? '（历史执行未记录模型）' : 'pi 默认 · 运行后显示实际值', title: '' }
   }
 
   function rawParam(name) {
@@ -558,10 +616,13 @@ export default function mount(el, props) {
     // 参数控件同步（来源标注/禁用态/未聚焦时刷新值）
     for (const f of refreshers) f()
 
-    // 运行时信息：有数据才显示
+    // 运行时信息：有数据才显示（🧠 模型行除外——始终显示）
     const i = info()
     branchLine.style.display = i.branch ? '' : 'none'
     if (i.branch) branchLine.textContent = `🌿 ${i.branch}`
+    const md = modelDisplay()
+    modelLine.textContent = `🧠 ${md.text}`
+    modelLine.title = md.title || ''
     const cmd = resumeCommand()
     sessionLine.style.display = i.sessionId || cmd ? '' : 'none'
     sessionText.textContent = i.sessionId ? `🔑 ${i.sessionId.slice(0, 8)}…` : '🔑 —'
@@ -572,7 +633,9 @@ export default function mount(el, props) {
     renderConclusion()
     renderChips()
 
-    statsLine.textContent = `${i.total} 条消息 · ${i.toolCalls} 次工具调用${i.turns ? ` · ${i.turns} 轮` : ''}`
+    // 回放态无 transcript 输出，拿不到消息条数：只报工具调用/轮数
+    const totalPart = i.total != null ? `${i.total} 条消息 · ` : ''
+    statsLine.textContent = `${totalPart}${i.toolCalls} 次工具调用${i.turns ? ` · ${i.turns} 轮` : ''}`
   }
 
   /* ---------------- 技能与工具统计徽章 ---------------- */
@@ -664,9 +727,25 @@ export default function mount(el, props) {
     if (!recent.length) {
       const empty = document.createElement('div')
       empty.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.3));text-align:center;font-size:10px;margin:auto'
-      empty.textContent = cur.status === 'running' ? '等待 pi 响应…' : '暂无对话记录'
+      if (cur.status === 'running') {
+        empty.textContent = '等待 pi 响应…'
+      } else {
+        // 回放态降级（1.4.0）：桥已退出且 outputs 无 transcript，不再显示空聊天流
+        empty.textContent = '💬 实时对话仅运行期可见'
+      }
       miniMsgs.append(empty)
     }
+    // 提示行：回放态无消息时改显落盘路径（等宽、过长省略、title 全文）；
+    // 选中路径不触发打开弹窗（stopPropagation），否则维持「点击打开对话窗口」
+    const recordPath = (!recent.length && cur.status !== 'running' && !bridge)
+      ? transcriptRecordPath() : ''
+    miniHint.textContent = recordPath || '💬 点击打开对话窗口'
+    miniHint.title = recordPath || '点击打开对话窗口'
+    miniHint.style.fontFamily = recordPath ? 'ui-monospace,Menlo,monospace' : ''
+    miniHint.style.overflow = 'hidden'
+    miniHint.style.textOverflow = 'ellipsis'
+    miniHint.style.whiteSpace = 'nowrap'
+    miniHint.onclick = recordPath ? (e) => e.stopPropagation() : null
     for (const m of recent) {
       if (m.role === 'user') {
         miniMsgs.append(miniBubble(m.text || '', 'flex-end', 'rgba(37,99,235,0.35)'))
@@ -800,6 +879,130 @@ export default function mount(el, props) {
     if (modalEl) { modalEl.remove(); modalEl = null; msgListEl = null; modalMetaEl = null }
   }
 
+  /* ---------------- 工具详情弹窗（聊天流工具行点击打开） ---------------- */
+
+  function fmtDuration(ms) {
+    const n = Number(ms)
+    if (ms == null || ms === '' || Number.isNaN(n) || n < 0) return null
+    return n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1)}s`
+  }
+
+  // 摘要行入参提炼（A1）：JSON 可解析时取主字段（command/path 等），否则原文；60 字截断
+  function toolArgsSummary(m) {
+    let s = ''
+    try {
+      const o = JSON.parse(m.args || '')
+      if (o && typeof o === 'object') {
+        for (const k of ['command', 'path', 'file_path', 'query', 'pattern', 'url']) {
+          if (typeof o[k] === 'string' && o[k]) { s = o[k]; break }
+        }
+      }
+    } catch { /* 非 JSON（或入参被截断）→ 用原文 */ }
+    if (!s) s = m.args || ''
+    s = String(s).replace(/\s+/g, ' ').trim()
+    return s.length > 60 ? s.slice(0, 60) + '…' : s
+  }
+
+  // 弹窗入参美化：优先 JSON 美化；被截断的 JSON 解析不了就原文展示
+  function prettyArgs(raw) {
+    const s = String(raw || '')
+    if (!s) return ''
+    try {
+      return JSON.stringify(JSON.parse(s), null, 2)
+    } catch {
+      return s
+    }
+  }
+
+  function closeToolDetail() {
+    if (toolDetailEsc) { document.removeEventListener('keydown', toolDetailEsc); toolDetailEsc = null }
+    if (toolDetailEl) { toolDetailEl.remove(); toolDetailEl = null }
+  }
+
+  function openToolDetail(m) {
+    if (toolDetailEl) closeToolDetail()  // 单例：点新块先关旧的
+    const overlay = document.createElement('div')
+    overlay.style.cssText = [
+      'position:fixed', 'inset:0', 'background:rgba(0,0,0,0.65)', 'z-index:10001',
+      'display:flex', 'align-items:center', 'justify-content:center',
+    ].join(';')
+    overlay.onclick = (e) => { if (e.target === overlay) closeToolDetail() }
+
+    const dialog = document.createElement('div')
+    dialog.style.cssText = [
+      'width:min(720px,92vw)', 'max-height:min(600px,86vh)', 'background:#0f172a',
+      'border:1px solid var(--nw-border, rgba(255,255,255,0.12))', 'border-radius:14px',
+      'display:flex', 'flex-direction:column', 'overflow:hidden',
+      'font-family:system-ui,sans-serif', 'color:var(--nw-text, rgba(255,255,255,0.85))',
+      'box-shadow:0 20px 60px rgba(0,0,0,0.5)',
+    ].join(';')
+
+    // head：状态色点 + 工具名 + 耗时 + ✕
+    const head = document.createElement('div')
+    head.style.cssText = [
+      'padding:10px 14px', 'border-bottom:1px solid var(--nw-border, rgba(255,255,255,0.08))',
+      'display:flex', 'align-items:center', 'gap:8px', 'flex-shrink:0',
+    ].join(';')
+    const dot = document.createElement('span')
+    dot.style.cssText = `width:9px;height:9px;border-radius:50%;flex-shrink:0;background:${m.isError ? 'var(--status-error, #fb7185)' : 'var(--status-success, #34d399)'}`
+    const title = document.createElement('strong')
+    title.textContent = m.name || 'tool'
+    title.style.cssText = 'font-size:13px;font-family:ui-monospace,Menlo,monospace'
+    const dur = fmtDuration(m.durationMs)
+    const durEl = document.createElement('span')
+    durEl.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.4));font-size:11px;flex:1;white-space:nowrap'
+    durEl.textContent = dur ? `⏱ ${dur}` : '⏱ —'
+    const closeBtn = document.createElement('button')
+    closeBtn.textContent = '✕'
+    closeBtn.style.cssText = btnStyle('transparent') + ';font-size:14px'
+    closeBtn.onclick = closeToolDetail
+    head.append(dot, title, durEl, closeBtn)
+
+    // body：入参/输出两段纯文本——不走 marked（工具输出是原始日志/文件内容，
+    // markdown 会误解析缩进与 # 开头行；旧 details 块同为纯文本，行为一致）
+    const body = document.createElement('div')
+    body.style.cssText = 'flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px'
+    const section = (label, text, placeholder) => {
+      const wrap = document.createElement('div')
+      const tag = document.createElement('div')
+      tag.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.4));font-size:10px;margin-bottom:3px'
+      tag.textContent = label
+      const pre = document.createElement('pre')
+      pre.style.cssText = [
+        'margin:0', 'padding:8px 10px', 'background:var(--nw-media-bg, rgba(0,0,0,0.3))', 'border-radius:7px',
+        'font-size:11px', 'white-space:pre-wrap', 'word-break:break-all',
+        'color:var(--nw-text-dim, rgba(255,255,255,0.75))', 'font-family:ui-monospace,Menlo,monospace',
+      ].join(';')
+      if (text) pre.textContent = text
+      else {
+        pre.style.color = 'var(--nw-text-faint, rgba(255,255,255,0.35))'
+        pre.style.fontStyle = 'italic'
+        pre.textContent = placeholder
+      }
+      wrap.append(tag, pre)
+      return wrap
+    }
+    body.append(
+      section('入参', prettyArgs(m.args), '（无入参）'),
+      section('输出', m.text || '', '（无输出）'),
+    )
+
+    // foot：截断说明（入参/输出在 main.py 侧按 MAX_TOOL_ARGS/MAX_TOOL_TEXT 截断）
+    const foot = document.createElement('div')
+    foot.style.cssText = [
+      'padding:8px 14px', 'border-top:1px solid var(--nw-border, rgba(255,255,255,0.08))',
+      'color:var(--nw-text-faint, rgba(255,255,255,0.35))', 'font-size:10px', 'flex-shrink:0',
+    ].join(';')
+    foot.textContent = '内容经截断（入参 ≤1200 / 输出 ≤4000 字符）'
+
+    dialog.append(head, body, foot)
+    overlay.append(dialog)
+    document.body.append(overlay)
+    toolDetailEl = overlay
+    toolDetailEsc = (e) => { if (e.key === 'Escape') closeToolDetail() }
+    document.addEventListener('keydown', toolDetailEsc)
+  }
+
   function bubble(contentEl, align, bg) {
     const row = document.createElement('div')
     row.style.cssText = `display:flex;justify-content:${align}`
@@ -857,10 +1060,15 @@ export default function mount(el, props) {
 
     const msgs = messages()
     if (!msgs.length) {
-      const empty = document.createElement('div')
-      empty.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.3));text-align:center;margin-top:40px;font-size:12px'
-      empty.textContent = '暂无对话记录'
-      msgListEl.append(empty)
+      if (cur.status === 'running') {
+        const empty = document.createElement('div')
+        empty.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.3));text-align:center;margin-top:40px;font-size:12px'
+        empty.textContent = '暂无对话记录'
+        msgListEl.append(empty)
+      } else {
+        // 回放态降级（1.4.0）：不再显示空聊天流，改为落盘路径提示
+        msgListEl.append(transcriptNotice())
+      }
     }
 
     for (const m of msgs) {
@@ -883,23 +1091,46 @@ export default function mount(el, props) {
         }
         msgListEl.append(bubble(wrap, 'flex-start', 'var(--nw-btn-bg, rgba(255,255,255,0.07))'))
       } else if (m.role === 'tool') {
-        const det = document.createElement('details')
-        det.style.cssText = 'max-width:82%;font-size:11px'
-        const sum = document.createElement('summary')
-        sum.style.cssText = `cursor:pointer;color:${m.isError ? 'var(--status-error, #fb7185)' : 'var(--nw-text-faint, rgba(255,255,255,0.4))'};font-family:ui-monospace,monospace`
-        sum.textContent = `${m.isError ? '✗' : '✓'} ${m.name || 'tool'}`
-        const body = document.createElement('pre')
-        body.style.cssText = [
-          'margin:4px 0 0', 'padding:6px 8px', 'background:var(--nw-media-bg, rgba(0,0,0,0.3))', 'border-radius:6px',
-          'font-size:10px', 'white-space:pre-wrap', 'word-break:break-all',
-          'color:var(--nw-text-dim, rgba(255,255,255,0.55))', 'max-height:180px', 'overflow:auto',
+        // 工具结果块（A1）：单行可点击摘要 → openToolDetail 弹窗；不再内联 <details>
+        // 展开（连续多工具块保持一行密度，列表 gap 8px 不变）
+        const line = document.createElement('div')
+        line.className = 'vibe-tool-row'
+        line.style.cssText = [
+          'display:flex', 'align-items:center', 'gap:6px', 'max-width:82%',
+          'font-size:11px', 'font-family:ui-monospace,Menlo,monospace',
+          `color:${m.isError ? 'var(--status-error, #fb7185)' : 'var(--nw-text-faint, rgba(255,255,255,0.4))'}`,
         ].join(';')
-        body.textContent = `${m.args ? m.args + '\n---\n' : ''}${m.text || ''}`
-        det.append(sum, body)
-        const row = document.createElement('div')
-        row.style.cssText = 'display:flex;justify-content:flex-start'
-        row.append(det)
-        msgListEl.append(row)
+        const icon = document.createElement('span')
+        icon.textContent = m.isError ? '✗' : '✓'
+        icon.style.flexShrink = '0'
+        const nameEl = document.createElement('span')
+        nameEl.textContent = m.name || 'tool'
+        nameEl.style.flexShrink = '0'
+        line.append(icon, nameEl)
+        const summary = toolArgsSummary(m)
+        if (summary) {
+          const sep = document.createElement('span')
+          sep.textContent = '·'
+          sep.style.flexShrink = '0'
+          const argsEl = document.createElement('span')
+          argsEl.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--nw-text-dim, rgba(255,255,255,0.55))'
+          argsEl.textContent = summary
+          line.append(sep, argsEl)
+        }
+        const dur = fmtDuration(m.durationMs)
+        if (dur) {
+          const durEl = document.createElement('span')
+          durEl.style.cssText = 'flex-shrink:0;color:var(--nw-text-faint, rgba(255,255,255,0.4))'
+          durEl.textContent = `⏱ ${dur}`
+          line.append(durEl)
+        }
+        const arrow = document.createElement('span')
+        arrow.textContent = '▸'
+        arrow.style.cssText = 'flex-shrink:0;opacity:0.7'
+        line.append(arrow)
+        line.title = '点击查看完整入参与输出'
+        line.onclick = () => openToolDetail(m)
+        msgListEl.append(line)
       } else {
         const row = document.createElement('div')
         row.style.cssText = 'text-align:center;color:var(--nw-text-faint, rgba(255,255,255,0.35));font-size:10px'
@@ -957,6 +1188,7 @@ export default function mount(el, props) {
       stopPolling()
       if (discoverTimer) clearInterval(discoverTimer)
       closeModal()
+      closeToolDetail()
       if (taskModalEl) { taskModalEl.remove(); taskModalEl = null }
       el.textContent = ''
     },
