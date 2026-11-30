@@ -87,6 +87,13 @@
   "extract": {
     "type": "codec-block"
   },
+  "ui": {
+    "entry": "ui/node-widget.js",
+    "width": 300,
+    "height": 260,
+    "collapsed": false,
+    "apiVersion": 1
+  },
   "timeout": 120,
   "executor": {
     "supportedTypes": [
