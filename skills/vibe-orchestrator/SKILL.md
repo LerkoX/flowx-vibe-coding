@@ -21,7 +21,7 @@ description: 动态编排 FlowX vibe coding 流水线完成大任务（触发词
 1. `flowx-studio server status`（stopped 则 `server start`）
 2. `flowx-studio node list --json` 确认节点版本：
    - `pi-vibe-coding@1.2.0+`（工具限制参数 1.1.0+；1.2.0 起每次运行全新会话）
-   - `git-worktree@1.1.0+`（1.1.0 起含 `action=commit` 检查点；1.0.0 仅 create/remove）
+   - `git-worktree@1.2.0+`（1.2.0 含 `action=commit` 检查点 + `action=rollback` 回滚；1.0.0 仅 create/remove）
 3. 确认目标目录是 git 仓库且工作树干净（`git -C <repo> status --porcelain`）。不干净**先问用户**怎么处理，不要擅自提交或stash用户未保存的改动。
 4. 用户有改代码习惯的话，开工前明确告知：工作流会真实修改该仓库。
 
@@ -37,7 +37,7 @@ description: 动态编排 FlowX vibe coding 流水线完成大任务（触发词
 - 写/改任何文件（代码、配置、文档）→ 实施节点
 - 跑测试/构建/lint 做验证 → **验证节点**（见 5，`tools: read,bash`）
 - 修 bug、救火、解冲突 → 实施节点/集成节点
-- git 写操作：commit / reset / merge / stash → git-worktree（`action=commit`）节点、节点 task 里的 git 指令（见 1）或 git-merge 节点
+- git 写操作：commit / reset / merge / stash → git-worktree（`action=commit`/`action=rollback`）节点、节点 task 里的 git 指令（见 1）或 git-merge 节点
 
 **✅ 允许（协调与沟通必需的最小操作）：**
 - flowx-studio CLI：server / workflow / execution / yaml / node 的查询与增删改（建图派发本身就是协调）
@@ -70,15 +70,28 @@ description: 动态编排 FlowX vibe coding 流水线完成大任务（触发词
 
 - **开工**：图里放 WT 节点即可；不要在主仓库工作区手动 `checkout -b` 跑节点。
 - **检查点（节点做，主 agent 不碰 git 写操作）**：两种形态任选：
-  - **结构化（推荐）**：实施节点前挂 `Ckpt` 节点（git-worktree@1.1.0+，`action=commit`、
+  - **结构化（推荐）**：实施节点前挂 `Ckpt` 节点（git-worktree@1.2.0+，`action=commit`、
     `path: "{{ WT.path }}"`）——工作区有改动才提交（status=committed，message 留空默认
     `ckpt: <节点ID>`），无改动幂等跳过（status=clean）并回显当前 HEAD；`{{ Ckpt.commit }}`
     可被下游整值/内嵌绑定，检查点链画布可见；
   - **轻量**：实施节点 task 固定第 0 步 `git add -A && git commit -m "ckpt: <节点ID>"`（零额外节点）。
   检查点 sha 用只读的 `git -C <worktree> log --oneline` 或 Ckpt 节点输出查看。
-- **回滚重做**：改该节点 task，第 0 步写 `git reset --hard <ckpt-sha>`（sha 可写死，也可
-  内嵌上游输出 `git reset --hard {{ Ckpt2.commit }}`——参数文本内嵌绑定已真机实证；
-  顺带清掉上一轮失败残留），然后 `execution continue --from <节点>` 重跑——节点自己清场自己重做。
+- **回滚重做**：两种形态任选：
+  - **结构化（推荐）**：快照上在失败节点前插 `Rollback` 节点（git-worktree@1.2.0+，
+    `action=rollback`、`path: "{{ WT.path }}"`、`target` 绑 `{{ Ckpt.commit }}` 或写死 sha），
+    语义 = reset --hard + clean 清失败残留（自动保留 .pi-vibe 会话，target 非法直接报错）。
+    注意 add-node 只加 after 边不改下游接线，插入要拆接边：
+    ```bash
+    flowx-studio yaml add-node snap.yaml --id Rollback --ref git-worktree@1.2.0 --after Ckpt1 \
+      --param 'action=rollback' --param 'path={{ WT.path }}' --param 'target={{ Ckpt1.commit }}'
+    flowx-studio yaml remove-edge snap.yaml --from Ckpt1 --to <失败节点>
+    flowx-studio yaml add-edge snap.yaml --from Rollback --to <失败节点>
+    flowx-studio execution continue --id <E> --file snap.yaml --from <失败节点> --follow
+    ```
+    ⚠️ `--from` 要指**失败节点**而不是 Rollback（reset 在快照应用前执行，新节点名会报
+    not found；Rollback 是 pending 新节点，拓扑序上会先于失败节点重跑而完成清场，exec 2150 实证）。
+  - **轻量**：改失败节点 task，第 0 步写 `git reset --hard <ckpt-sha>`（可内嵌 `{{ Ckpt.commit }}`，
+    参数文本内嵌绑定已真机实证）。
 - **交付合并**：验证通过后追加 `git-merge` 节点合回主仓库（见 4.5），不要手动 merge 主仓库。
 
 ## 2. 动态编排闭环（核心流程）
@@ -114,9 +127,9 @@ flowx-studio execution continue --id <E> --file snap.yaml --follow
 ### 2.2 原地重做节点
 
 ```bash
-# failed/未运行节点：改快照里它的 params，task 第 0 步加 `git reset --hard <ckpt-sha>`
-# （sha 来自只读 git log / 上游 Ckpt 节点输出，可内嵌 {{ Ckpt.commit }}），continue --file 即重跑
-# 已成功但要重做：同上（回滚到该节点检查点），然后：
+# failed/未运行节点：改快照里它的 params，或插 Rollback 节点清场（见 1 的插边模板），
+# continue --file 即重跑
+# 已成功但要重做：同上，然后：
 flowx-studio execution continue --id <E> --from <节点ID> --file snap.yaml --follow
 ```
 
@@ -155,7 +168,7 @@ worktree 已是默认形态（见 1），并行 = 图里放多个 WT 节点，�
 Nodes:
   WT_A:
     config:
-      nodeRef: git-worktree@1.0.0
+      nodeRef: git-worktree@1.2.0
       params: {repo: /path/to/repo}          # branch/path 留空自动唯一
   VibeA:
     config:
@@ -208,8 +221,8 @@ Nodes:
 注意：纯名字的 `tools` 是**白名单替换**默认集（read/bash/edit/write），不给 bash 就不能跑命令；`+name/-name` 形式才是增减。
 
 验证节点 workdir 绑要验的 worktree（`{{ WT.path }}`），在合并前把关；整体验收可另派一个
-对主仓库跑的验证节点（Merge 之后）。检查点/整理提交用 git-worktree `action=commit` 节点；
-批量回滚等其它 git 写操作派 `tools: bash` 的节点，不要自己动手。
+对主仓库跑的验证节点（Merge 之后）。检查点用 git-worktree `action=commit`、回滚用
+`action=rollback`；其它 git 写操作（整理提交等）派 `tools: bash` 的节点，不要自己动手。
 
 ## 6. 执行监控与失败处理
 
@@ -236,13 +249,13 @@ Nodes:
   WT:
     name: 工作区
     config:
-      nodeRef: git-worktree@1.1.0
+      nodeRef: git-worktree@1.2.0
       params:
         repo: /path/to/repo
   Ckpt:
     name: 检查点
     config:
-      nodeRef: git-worktree@1.1.0
+      nodeRef: git-worktree@1.2.0
       params:
         action: commit
         path: "{{ WT.path }}"
