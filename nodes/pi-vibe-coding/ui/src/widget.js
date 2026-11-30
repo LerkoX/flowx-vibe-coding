@@ -32,8 +32,13 @@
  * 本组件通过 Studio 执行日志 API（同源 cookie 认证）解析该行获得桥地址，
  * 之后轮询桥接口 GET /state（messages / tool_stats / conclusion）。
  * 节点非 running 时降级为只读模式（数据源 outputs：conclusion / tool_stats /
- * model / session_dir 等）。1.4.0 起 outputs 不再携带 transcript（防执行日志爆炸）：
- * 实时聊天流仅运行期可见，回放态显示完整记录落盘路径的降级提示（结论区照旧）。
+ * model / session_dir 等）。1.4.0 起 outputs 不再携带 transcript（防执行日志爆炸）。
+ *
+ * 1.5.0（回放态对话可见）：运行结束后按需拉取落盘的 transcript 文件——
+ * `outputs.transcript_file` 路径 + 同源 `GET /api/v1/media/file?path=...`（浏览器自动带
+ * flowx_token cookie，不加 Authorization 头）→ 与运行期同一套气泡渲染路径（工具块单行
+ * 摘要 + 点击弹窗、模型行、结论、错误条）。transcript 依旧不回到 outputs / 执行日志：
+ * 拉取失败（403 白名单外 / 404 文件不存在 / 解析失败 / 离线）退回原路径提示并附原因。
  */
 
 const STATUS_META = {
@@ -45,6 +50,15 @@ const STATUS_META = {
 }
 
 const BRIDGE_RE = /VIBE_BRIDGE\s+url=(\S+)\s+token=(\S+)/
+
+// 回放态 transcript 直读出口（Studio 媒体白名单内的任意文件，见 media_handler.go）
+const REPLAY_MEDIA_URL = '/api/v1/media/file?path='
+
+// 回放态 transcript 拉取缓存（模块级，跨 mount 共享）：
+//   key = `<execution.id>|<nodeId>|<数据源 URL>`  （URL 含 transcript_file 全路径）
+//   值  = { key, messages, state: 'loading'|'ok'|'error', error }
+// 同一 key 只拉一次——单份 transcript 上限 ~1.6MB，避免打开弹窗/重渲时重复下载。
+const replayCache = new Map()
 
 // 注入一次：黄灯闪烁动画 + .vibe-md（marked 渲染产物）的暗色主题样式
 const WIDGET_STYLE_ID = 'vibe-widget-style'
@@ -437,12 +451,16 @@ export default function mount(el, props) {
   }
 
   // 回放态降级提示（方案 A）：不再显示空聊天流，改为一条明确提示 +
-  // 落盘路径（等宽、可选中复制、过长省略；title 悬停看全文）
+  // 落盘路径（等宽、可选中复制、过长省略；title 悬停看全文）。
+  // 1.5.0：拉取失败时横幅附上具体原因（不静默失败）+ 「重试」按钮。
   function transcriptNotice() {
+    const st = replayState()
     const wrap = document.createElement('div')
     wrap.style.cssText = 'text-align:center;margin-top:40px;font-size:12px;color:var(--nw-text-faint, rgba(255,255,255,0.35));padding:0 18px'
     const line = document.createElement('div')
-    line.textContent = '💬 实时对话仅运行期可见；完整记录：'
+    line.textContent = st === 'ok'
+      ? '💬 本次运行的对话记录为空；完整记录：'
+      : '💬 实时对话仅运行期可见；完整记录：'
     wrap.append(line)
     const path = transcriptRecordPath()
     const p = document.createElement('div')
@@ -459,13 +477,147 @@ export default function mount(el, props) {
       p.textContent = '（本次运行未落盘：写盘失败或无会话记录）'
     }
     wrap.append(p)
+    // 拉取失败原因 + 手动重试（403=白名单外 / 404=文件不存在 / 解析失败 / 离线）
+    const e = replayEntry()
+    if (st === 'error' && e && e.error) {
+      const why = document.createElement('div')
+      why.style.cssText = 'margin-top:10px;font-size:11px;line-height:1.5;color:rgba(251,113,133,0.9);padding:0 6px'
+      why.textContent = `⚠️ 历史对话读取失败：${e.error}`
+      const retry = document.createElement('button')
+      retry.textContent = '重试'
+      retry.style.cssText = btnStyle('transparent') + ';margin-top:8px'
+      retry.onclick = (ev) => { ev.stopPropagation(); replayRetry() }
+      wrap.append(why, retry)
+    }
     return wrap
   }
 
+  // 回放态拉取中占位提示
+  function replayLoadingNotice() {
+    const wrap = document.createElement('div')
+    wrap.style.cssText = 'text-align:center;margin-top:40px;font-size:12px;color:var(--nw-text-faint, rgba(255,255,255,0.35))'
+    wrap.textContent = '⏳ 加载历史对话…'
+    return wrap
+  }
+
+  /* ---------------- 回放态 transcript 按需拉取（1.5.0） ----------------
+   * 1.4.0 把 transcript 移出 outputs 后，回放态（桥已退出）看不到对话。这里在回放态用
+   * 同源 `GET /api/v1/media/file?path=<transcript_file>` 直读落盘文件——浏览器自动带
+   * flowx_token cookie，**不加** Authorization 头（探查实证该端点接受 cookie，且属宽松
+   * 限流档）。数据源优先级：
+   *   1) bridge && liveMessages      运行期实时流（行为零变化）
+   *   2) props.media.transcript      Studio 媒体通道物化版（探查方案 A 的兼容位）
+   *   3) outputs.transcript_file     /media/file 白名单直读（本版实现）
+   *   4) transcriptNotice()          现有降级提示（1.5.0 起附失败原因）
+   */
+
+  // 回放态判定：节点不在 running，且没有运行期累积的实时消息
+  function isReplayMode() {
+    return cur.status !== 'running' && !(bridge && liveMessages.length)
+  }
+
+  // 回放态 transcript 读取地址；空串 = 没有可用数据源
+  function replayUrl() {
+    const mediaUrl = String((cur.media && cur.media.transcript) || '')
+    if (mediaUrl) return mediaUrl
+    const file = String(((cur.outputs || {}).transcript_file) || '').trim()
+    if (!file) return ''
+    return REPLAY_MEDIA_URL + encodeURIComponent(file)
+  }
+
+  function replayKey() {
+    const url = replayUrl()
+    if (!url) return ''
+    const execId = (cur.execution && cur.execution.id) || ''
+    return `${execId}|${cur.nodeId || ''}|${url}`
+  }
+
+  function replayEntry() {
+    const key = replayKey()
+    return key ? (replayCache.get(key) || null) : null
+  }
+
+  function replayState() {
+    if (!replayUrl()) return 'idle'
+    const e = replayEntry()
+    return (e && e.state) || 'idle'
+  }
+
+  function replayTotal() {
+    const e = replayEntry()
+    return e && e.state === 'ok' ? e.messages.length : null
+  }
+
+  // HTTP 状态码 → 用户可读原因（不静默失败）
+  function replayHttpError(status) {
+    if (status === 403) return 'HTTP 403 · 该目录不在 Studio 媒体白名单内，无法直读'
+    if (status === 404) return 'HTTP 404 · 记录文件不存在（可能已清理或未落盘）'
+    if (status === 401) return 'HTTP 401 · 未通过 Studio 认证（请刷新页面重新登录）'
+    if (status === 429) return 'HTTP 429 · 请求过于频繁，请稍后重试'
+    return `HTTP ${status} · Studio 媒体接口返回异常`
+  }
+
+  // 写入缓存条目并刷新卡片 / 弹窗（卸载后不再碰 DOM）
+  function markReplay(key, entry) {
+    replayCache.set(key, entry)
+    if (destroyed) return
+    render()
+    renderModalMeta()
+    renderModalMessages()
+  }
+
+  // 拉取一次（force=true 用于「重试」按钮）
+  async function loadReplay(force) {
+    if (destroyed || !isReplayMode()) return
+    const key = replayKey()
+    if (!key) return
+    const hit = replayCache.get(key)
+    // 已加载 / 加载中 / 已失败 → 直接复用缓存（失败不自动重试，避免每次重渲都打一次 403）
+    if (hit && !force) return
+    const url = replayUrl()
+    replayCache.set(key, { key, messages: [], state: 'loading', error: '' })
+    render()
+    renderModalMessages()
+    let resp
+    try {
+      resp = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json, */*' } })
+    } catch (e) {
+      const msg = (e && e.message) ? e.message : '网络不可达'
+      markReplay(key, { key, messages: [], state: 'error', error: `无法连接 Studio（${msg}）` })
+      return
+    }
+    if (!resp.ok) {
+      markReplay(key, { key, messages: [], state: 'error', error: replayHttpError(resp.status) })
+      return
+    }
+    let data
+    try {
+      data = await resp.json()
+    } catch {
+      markReplay(key, { key, messages: [], state: 'error', error: '返回内容不是合法 JSON（文件可能损坏）' })
+      return
+    }
+    if (!Array.isArray(data)) {
+      markReplay(key, { key, messages: [], state: 'error', error: '返回内容不是对话数组（transcript 格式不符）' })
+      return
+    }
+    const msgs = data.filter((m) => m && typeof m === 'object')
+    markReplay(key, { key, messages: msgs, state: 'ok', error: '' })
+  }
+
+  // 手动重试：丢弃失败缓存后重拉
+  function replayRetry() {
+    const key = replayKey()
+    if (key) replayCache.delete(key)
+    loadReplay(true)
+  }
+
   function messages() {
-    // 运行期（桥在线）数据源不变；回放态 outputs 无 transcript → 空列表，
- // 由降级提示接管（renderMini / renderModalMessages）
-    return bridge && liveMessages.length ? liveMessages : []
+    // 数据源优先级：运行期桥消息 > 回放态拉取的 transcript > 空（降级提示接管）
+    if (bridge && liveMessages.length) return liveMessages
+    const e = replayEntry()
+    if (e && e.state === 'ok' && e.messages.length) return e.messages
+    return []
   }
 
   // 空助手条目判定：text 为空/空白 且 tools 为空/缺失——pi 在 API 报错时（如
@@ -524,7 +676,8 @@ export default function mount(el, props) {
       task: (live && live.task) || o.summary || paramValue('task') || '',
       turns: live ? live.turns : (o.turns || '0'),
       toolCalls: live ? live.tool_calls : (o.tool_calls || '0'),
-      total: live ? live.total : null,   // 回放态不再知道消息条数（transcript 不在 outputs）
+      // 回放态：1.5.0 起拉到 transcript 文件即可报条数，拉不到仍为 null
+      total: live ? live.total : replayTotal(),
     }
   }
 
@@ -776,6 +929,11 @@ export default function mount(el, props) {
       empty.style.cssText = 'color:var(--nw-text-faint, rgba(255,255,255,0.3));text-align:center;font-size:10px;margin:auto'
       if (cur.status === 'running') {
         empty.textContent = '等待 pi 响应…'
+      } else if (replayState() === 'loading') {
+        // 1.5.0：回放态正在拉 transcript 文件
+        empty.textContent = '⏳ 加载历史对话…'
+      } else if (replayState() === 'ok') {
+        empty.textContent = '💬 对话记录为空'
       } else {
         // 回放态降级（1.4.0）：桥已退出且 outputs 无 transcript，不再显示空聊天流
         empty.textContent = '💬 实时对话仅运行期可见'
@@ -890,6 +1048,8 @@ export default function mount(el, props) {
     renderModalMeta()
     renderModalMessages()
     if (bridge) startPolling()
+    // 回放态：弹窗打开即确保 transcript 已拉（缓存命中则零请求）
+    loadReplay()
   }
 
   // 技能与工具统计区（每次轮询重渲；结论只在卡片上展示，不进弹窗）
@@ -1118,8 +1278,9 @@ export default function mount(el, props) {
         empty.textContent = '暂无对话记录'
         msgListEl.append(empty)
       } else {
-        // 回放态降级（1.4.0）：不再显示空聊天流，改为落盘路径提示
-        msgListEl.append(transcriptNotice())
+        // 回放态降级（1.4.0）：不再显示空聊天流，改为落盘路径提示；
+        // 1.5.0：加载中显示进度，拉取失败在提示里附原因
+        msgListEl.append(replayState() === 'loading' ? replayLoadingNotice() : transcriptNotice())
       }
     }
 
@@ -1222,6 +1383,8 @@ export default function mount(el, props) {
       // 节点不再 running：桥随之退出，停轮询但保留已累积的消息展示
       if (discoverTimer) { clearInterval(discoverTimer); discoverTimer = null }
       stopPolling()
+      // 回放态：按需拉取落盘的 transcript 文件恢复完整对话（同一 key 只拉一次）
+      loadReplay()
     }
   }
 
