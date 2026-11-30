@@ -1,0 +1,97 @@
+{
+  "name": "git-merge",
+  "displayName": "Git Merge",
+  "description": "把指定分支合回主仓库目标分支（仅 local 执行器），vibe coding 流水线的交付合并收尾节点。前置校验主仓库工作区干净（merge 会改主仓库现场，不干净直接报错，提示先提交或 stash）；正常路径 checkout target_branch（留空=当前分支）→ git merge（squash=1 时 --squash 后单提交，message 可定制，留空自动生成）；冲突时先收集冲突文件清单（git diff --name-only --diff-filter=U）再 merge --abort 恢复现场，节点失败并逐行输出冲突文件，编排器据此派集成节点反向合并解冲突后重跑。remove_after=1 时合并成功后回收该分支位于 <repo>/.flowx/worktrees/ 下的干净 worktree 并 git branch -d。",
+  "version": "1.0.0",
+  "author": "flowx-team",
+  "tags": [
+    "git",
+    "merge",
+    "vibe-coding"
+  ],
+  "icon": "🔀",
+  "language": "python",
+  "entry": "main.py",
+  "parameters": [
+    {
+      "name": "repo",
+      "type": "string",
+      "description": "主 git 仓库路径（合并发生在它的工作区）",
+      "required": true
+    },
+    {
+      "name": "branch",
+      "type": "string",
+      "description": "要合入的分支名（通常是 git-worktree 节点输出的 {{ WT.branch }}）",
+      "required": true
+    },
+    {
+      "name": "target_branch",
+      "type": "string",
+      "description": "合入的目标分支，留空 = repo 当前分支",
+      "required": false,
+      "default": ""
+    },
+    {
+      "name": "squash",
+      "type": "string",
+      "description": "1 = git merge --squash 后压成单个提交（交付历史干净，压掉中间 ckpt 提交），默认 0 普通合并",
+      "required": false,
+      "default": "0"
+    },
+    {
+      "name": "message",
+      "type": "string",
+      "description": "合并提交信息，留空自动生成",
+      "required": false,
+      "default": ""
+    },
+    {
+      "name": "remove_after",
+      "type": "string",
+      "description": "合并成功后，若该分支的 worktree 在 <repo>/.flowx/worktrees/ 下且工作区干净，则 git worktree remove + git branch -d 回收，默认 0",
+      "required": false,
+      "default": "0"
+    }
+  ],
+  "env": {
+    "MERGE_REPO": "{{ Param.repo }}",
+    "MERGE_BRANCH": "{{ Param.branch }}",
+    "MERGE_TARGET_BRANCH": "{{ Param.target_branch }}",
+    "MERGE_SQUASH": "{{ Param.squash }}",
+    "MERGE_MESSAGE": "{{ Param.message }}",
+    "MERGE_REMOVE_AFTER": "{{ Param.remove_after }}"
+  },
+  "outputs": [
+    {
+      "name": "commit",
+      "type": "string",
+      "description": "合并后目标分支的 HEAD sha"
+    },
+    {
+      "name": "status",
+      "type": "string",
+      "description": "merged"
+    },
+    {
+      "name": "branch",
+      "type": "string",
+      "description": "被合入的分支名"
+    },
+    {
+      "name": "target_branch",
+      "type": "string",
+      "description": "实际合入的目标分支名"
+    }
+  ],
+  "extract": {
+    "type": "codec-block"
+  },
+  "timeout": 120,
+  "executor": {
+    "supportedTypes": [
+      "local"
+    ],
+    "preferredType": "local"
+  }
+}
