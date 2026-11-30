@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
-"""git-worktree 节点：为 vibe coding 流水线创建/回收 git worktree 隔离工作区。
+"""git-worktree 节点：为 vibe coding 流水线创建/回收 git worktree 隔离工作区，
+并对指定工作区做结构化检查点提交（commit）。
 
 用途：并行的 pi-vibe-coding 节点共用同一工作树会互相干扰（并发改同一批文件），
-本节点给每个分支出独立 worktree，把「并行隔离」从口头约定变成图结构。
+本节点给每个分支出独立 worktree，把「并行隔离」变成图结构；commit 动作把
+「检查点提交」也变成图结构（vibe 编排纪律：主 agent 不碰 git 写操作，
+检查点/提交全部由节点完成，2026-11-29 用户确立）。
 
 环境变量（flowx.json env 注入，WORKTREE_* 优先，兼容 FLOWX_PARAM_*；
 不做裸名回退——裸 PATH/HOME 会撞系统环境变量）：
-  WORKTREE_REPO           主 git 仓库路径（必填）
-  WORKTREE_ACTION         create（默认）/ remove
+  WORKTREE_REPO           主 git 仓库路径（create/remove 必填；commit 不需要）
+  WORKTREE_ACTION         create（默认）/ remove / commit
   WORKTREE_BRANCH         分支名，默认 flowx/<FLOWX_WORKFLOW_ID>/<FLOWX_NODE_ID>
-  WORKTREE_PATH           落点，默认 <repo>/.flowx/worktrees/<分支名扁平化>
+  WORKTREE_PATH           落点（create/remove）；commit 时 = 要提交的工作区路径（必填，
+                          通常整值绑定上游 WT 节点的 {{ WT.path }}）
   WORKTREE_DELETE_BRANCH  remove 时是否同时删分支，默认 0
+  WORKTREE_MESSAGE        commit 时的提交信息，留空默认 "ckpt: <FLOWX_NODE_ID>"
+
+commit 语义（检查点）：
+  - 工作区有改动（含 untracked）→ git add -A && git commit -m <message>，status=committed；
+  - 无改动 → 幂等跳过提交，status=clean，commit 回显当前 HEAD sha——
+    回滚 reset --hard 到它效果一致（工作区本来就干净）。
 """
 import json
 import os
@@ -59,13 +69,65 @@ def worktree_paths(repo):
     }
 
 
+def emit(path, branch, commit, status):
+    print("```flowx-yaml")
+    for k, v in {"path": path, "branch": branch, "commit": commit,
+                 "status": status}.items():
+        print(f"{k}: {json.dumps(str(v), ensure_ascii=False)}")
+    print("```")
+    sys.stdout.flush()
+
+
+def is_git_repo(path):
+    return (os.path.isdir(path)
+            and git(path, "rev-parse", "--git-dir", check=False).returncode == 0)
+
+
+def do_commit(path, message):
+    """检查点提交：有改动才提交（幂等），返回 (branch, commit, status)。"""
+    branch = git(path, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if not message:
+        node_id = os.environ.get("FLOWX_NODE_ID", "") or "flowx"
+        message = f"ckpt: {node_id}"
+    if git(path, "status", "--porcelain").stdout.strip():
+        git(path, "add", "-A")
+        git(path, "commit", "-m", message)
+        status = "committed"
+        log(f"已提交检查点: {message}")
+    else:
+        status = "clean"
+        log("工作区无改动，跳过提交（幂等）")
+    commit = git(path, "rev-parse", "HEAD").stdout.strip()
+    log(f"HEAD: {commit} (branch={branch})")
+    return branch, commit, status
+
+
 def main():
-    repo = os.path.abspath(os.path.expanduser(param("repo")))
     action = (param("action") or "create").strip()
     branch = param("branch").strip()
     path = param("path").strip()
     delete_branch = param("delete_branch", "0").strip() == "1"
+    message = param("message").strip()
 
+    if action not in ("create", "remove", "commit"):
+        log_error(f"未知 action: {action}（支持 create/remove/commit）")
+        sys.exit(1)
+
+    if action == "commit":
+        # commit 只作用于 path 指定的工作区（它是独立 git 工作树，不需要 repo）。
+        if not path:
+            log_error("action=commit 需要 path（要提交的 worktree 路径，可绑 {{ WT.path }}）")
+            sys.exit(1)
+        path = os.path.abspath(os.path.expanduser(path))
+        if not is_git_repo(path):
+            log_error(f"不是 git 仓库: {path}")
+            sys.exit(1)
+        branch, commit, status = do_commit(path, message)
+        emit(path, branch, commit, status)
+        return
+
+    # ---- create / remove：需要主仓库 ----
+    repo = os.path.abspath(os.path.expanduser(param("repo")))
     if not os.path.isdir(repo):
         log_error(f"仓库不存在: {repo}")
         sys.exit(1)
@@ -114,16 +176,8 @@ def main():
             git(repo, "branch", "-D", branch)
             log(f"已删除分支: {branch}")
         status = "removed"
-    else:
-        log_error(f"未知 action: {action}（支持 create/remove）")
-        sys.exit(1)
 
-    print("```flowx-yaml")
-    for k, v in {"path": path, "branch": branch, "commit": commit,
-                 "status": status}.items():
-        print(f"{k}: {json.dumps(str(v), ensure_ascii=False)}")
-    print("```")
-    sys.stdout.flush()
+    emit(path, branch, commit, status)
 
 
 if __name__ == "__main__":

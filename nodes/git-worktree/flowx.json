@@ -1,8 +1,8 @@
 {
   "name": "git-worktree",
   "displayName": "Git Worktree",
-  "description": "为 vibe coding 流水线创建/移除 git worktree 隔离工作区（仅 local 执行器）。create：从主仓库当前 HEAD 切出独立工作区（分支默认 flowx/<执行ID>/<节点ID>，落点默认 <repo>/.flowx/worktrees/<分支扁平化>），已存在则幂等复用；输出 path/branch/commit 供下游 pi-vibe-coding 节点的 workdir 整值绑定，实现并行分支互不干扰的结构性隔离。remove：git worktree remove --force 回收工作区，可选同时删除分支。⚠️ worktree 落在仓库内 .flowx/ 目录下，主仓库应把 .flowx/ 加入 .gitignore。",
-  "version": "1.0.0",
+  "description": "为 vibe coding 流水线创建/移除 git worktree 隔离工作区，或对指定工作区做检查点提交（仅 local 执行器）。create：从主仓库当前 HEAD 切出独立工作区（分支默认 flowx/<执行ID>/<节点ID>，落点默认 <repo>/.flowx/worktrees/<分支扁平化>），已存在则幂等复用；输出 path/branch/commit 供下游 pi-vibe-coding 节点的 workdir 整值绑定，实现并行分支互不干扰的结构性隔离。remove：git worktree remove --force 回收工作区，可选同时删除分支。commit：在 path 指定的工作区里 git add -A && git commit（检查点提交——vibe 编排纪律：主 agent 不碰 git 写操作，检查点全部走本节点）；无改动时幂等跳过并回显当前 HEAD sha。⚠️ worktree 落在仓库内 .flowx/ 目录下，主仓库应把 .flowx/ 加入 .gitignore。",
+  "version": "1.1.0",
   "author": "flowx-team",
   "tags": [
     "git",
@@ -16,13 +16,13 @@
     {
       "name": "repo",
       "type": "string",
-      "description": "主 git 仓库路径（worktree 从它的当前 HEAD 切出）",
+      "description": "主 git 仓库路径（worktree 从它的当前 HEAD 切出；action=commit 时不需要）",
       "required": true
     },
     {
       "name": "action",
       "type": "string",
-      "description": "create（创建/复用工作区，默认）或 remove（回收工作区）",
+      "description": "create（创建/复用工作区，默认）、remove（回收工作区）或 commit（对 path 指定的工作区做检查点提交）",
       "required": false,
       "default": "create"
     },
@@ -36,7 +36,14 @@
     {
       "name": "path",
       "type": "string",
-      "description": "worktree 落点路径。留空默认 <repo>/.flowx/worktrees/<分支名扁平化>；已存在且已注册为 worktree 时幂等复用",
+      "description": "worktree 落点路径，create/remove 时留空默认 <repo>/.flowx/worktrees/<分支名扁平化>，已存在且已注册为 worktree 时幂等复用；action=commit 时 = 要提交的工作区路径（必填，通常整值绑定上游 WT 节点的 {{ WT.path }}）",
+      "required": false,
+      "default": ""
+    },
+    {
+      "name": "message",
+      "type": "string",
+      "description": "仅 action=commit 生效：提交信息，留空默认 \"ckpt: <节点ID>\"",
       "required": false,
       "default": ""
     },
@@ -53,7 +60,8 @@
     "WORKTREE_ACTION": "{{ Param.action }}",
     "WORKTREE_BRANCH": "{{ Param.branch }}",
     "WORKTREE_PATH": "{{ Param.path }}",
-    "WORKTREE_DELETE_BRANCH": "{{ Param.delete_branch }}"
+    "WORKTREE_DELETE_BRANCH": "{{ Param.delete_branch }}",
+    "WORKTREE_MESSAGE": "{{ Param.message }}"
   },
   "outputs": [
     {
@@ -69,12 +77,12 @@
     {
       "name": "commit",
       "type": "string",
-      "description": "worktree HEAD 的 commit sha（create 时输出）"
+      "description": "工作区 HEAD commit sha（create/commit 时输出；commit 无改动时回显当前 HEAD；remove 为空）"
     },
     {
       "name": "status",
       "type": "string",
-      "description": "created / reused / removed"
+      "description": "created / reused / removed / committed / clean"
     }
   ],
   "extract": {
