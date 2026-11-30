@@ -1,7 +1,8 @@
 {
   "name": "pi-vibe-coding",
   "displayName": "Vibe Coding (pi)",
-  "description": "驱动本机 pi CLI 无人值守执行 vibe coding 任务的纯执行节点。下发任务后 pi 自主完成（首个 prompt 自动带「无人值守、不要提问」前缀，不注入 ask_user 扩展，画布无输入交互）；pi 回合结束自动置成功（绿灯），崩溃/超时（默认 48 小时）置失败（红灯）。画布组件实时展示对话 transcript、结论（末条助手回复）与工具调用统计（skill：read */skills/*/SKILL.md 判定；MCP/扩展：内置工具集之外的工具名；其余为内置）。pi 会话按节点隔离持久化在 <workdir>/.pi-vibe/sessions/<节点ID>/（供终端接管与审计）；每次运行一律开新会话（1.2.0 起移除 -c 续聊：重跑=重做，配合 git 检查点回滚实现干净重做）。支持 tools/exclude_tools 工具白/黑名单。仅支持 local 执行器。⚠️ 并行运行多个本节点共用 workdir 时，pi 进程并发改同一工作树可能互相干扰，并行场景请用 git-worktree 节点给各分支配独立工作区。",  "version": "1.2.0",
+  "description": "驱动本机 pi CLI 无人值守执行 vibe coding 任务的纯执行节点。下发任务后 pi 自主完成（首个 prompt 自动带「无人值守、不要提问」前缀，不注入 ask_user 扩展，画布无输入交互）；pi 回合结束自动置成功（绿灯），崩溃/超时（默认 48 小时）置失败（红灯）。画布组件实时展示对话 transcript、结论（末条助手回复）与工具调用统计（skill：read */skills/*/SKILL.md 判定；MCP/扩展：内置工具集之外的工具名；其余为内置）。pi 会话按节点隔离持久化在 <workdir>/.pi-vibe/sessions/<节点ID>/（供终端接管与审计）；每次运行一律开新会话（1.2.0 起移除 -c 续聊：重跑=重做，配合 git 检查点回滚实现干净重做）。支持 tools/exclude_tools 工具白/黑名单。仅支持 local 执行器。⚠️ 并行运行多个本节点共用 workdir 时，pi 进程并发改同一工作树可能互相干扰，并行场景请用 git-worktree 节点给各分支配独立工作区。",
+  "version": "1.2.0",
   "author": "flowx-team",
   "tags": [
     "vibe-coding",
@@ -140,7 +141,7 @@
   },
   "ui": {
     "entry": "ui/node-widget.js",
-    "width": 340,
+    "width": 680,
     "height": -1,
     "collapsed": false,
     "apiVersion": 1
