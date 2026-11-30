@@ -20,8 +20,11 @@
     assistant 消息 provider/model 兜底 → /state.model_actual / model_name
     与节点输出 model；参数留空时即 pi 解析出的默认模型；
   - 对话记录不进节点输出（引擎把每个 output 打一行进 execution logs，
-    40 万字符级 transcript 会撑爆日志工具）：压缩 JSON 落盘
-    <workdir>/.pi-vibe/transcripts/<执行ID或会话ID>.json（.pi-vibe 已 gitignore），
+    40 万字符级 transcript 会撑爆日志工具）：压缩 JSON 落盘（1.6.0 起落在
+    workdir 之外，避免 worktree 回收带走记录）：
+      VIBE_TRANSCRIPT_DIR（若给）/ 默认 ~/flowx-output/vibe-transcripts/ /
+      兜底 <workdir>/.pi-vibe/transcripts/（前两者不可写时）
+    文件名 <执行ID>-<节点ID>.json（同执行多节点不互相覆盖）；
     outputs 只带 transcript_file 路径；tool_stats 只留计数汇总，无逐次明细；
   - pi 会话按节点隔离持久化在 <workdir>/.pi-vibe/sessions/<节点ID>/，
     **每次运行一律开新会话，不做 -c 续聊**——纯执行模式没有聊天 UI，
@@ -44,11 +47,13 @@
                     在其它选择结果之后禁用，MCP 工具可用 'mcp__*' 整体禁用
   VIBE_TIMEOUT      秒，0 表示不限，默认 172800（48 小时）
   VIBE_BRIDGE_PORT  桥接端口，0 表示由内核自动分配空闲端口（默认，避免并行节点端口冲突）
+  VIBE_TRANSCRIPT_DIR 可选，transcript 落盘目录（绝对路径）；不给则用
+                     ~/flowx-output/vibe-transcripts/，不可写再兜底 workdir 内
 
 运行时注入（flowx 引擎自动提供，无需配置）：
   FLOWX_WORKFLOW_ID  执行实例标识（flowx-studio 中为 exec-<执行ID>），
-                     与 FLOWX_NODE_ID 一起用于会话隔离
-  FLOWX_NODE_ID      节点 ID（会话目录划分依据）
+                     与 FLOWX_NODE_ID 一起用于会话隔离与 transcript 文件名
+  FLOWX_NODE_ID      节点 ID（会话目录划分依据 + transcript 文件名后缀）
 """
 import json
 import os
@@ -72,6 +77,11 @@ OUT_CHARS = 800_000     # transcript 文件最大字符（1.4.0 起写文件不�
                         # 引擎不再把它整行打进执行日志）。预算核算：工具条目放宽到
                         # args≤1200 + text≤4000 后，100 条 + JSON 转义膨胀可达
                         # ~700K，超限由减半丢弃循环兜底
+# transcript 默认落盘目录（1.6.0）：workdir 是 git worktree，收尾 git-merge
+# remove_after=1 会删掉 worktree，落盘在 workdir 内的记录会随之消失（exec 2151
+# 实证：回放永久看不到）。~/flowx-output 在 Studio 媒体白名单内 → 回放可直接读。
+DEFAULT_TRANSCRIPT_DIR = "~/flowx-output/vibe-transcripts"
+
 MAX_TOOL_ARGS = 1200    # 工具入参截断上限（画布工具弹窗展示完整入参）
 MAX_TOOL_TEXT = 4000    # 工具输出预览截断上限（画布工具弹窗展示完整输出）
 
@@ -617,29 +627,84 @@ def handle_event(state, ev):
                 state.mark_success(i)
 
 
+def safe_name(raw, fallback="run"):
+    """文件名安全化：非 [A-Za-z0-9_.-] 字符替换 `_`，截 120 字符。"""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(raw or ""))[:120] or fallback
+
+
+def _writable_dir(path):
+    """确保目录存在且可写（写探针文件验证；探针失败抛异常，由调用方兜底）。"""
+    os.makedirs(path, exist_ok=True)
+    probe = os.path.join(path, f".vibe_probe_{os.getpid()}")
+    with open(probe, "w", encoding="utf-8") as f:
+        f.write("ok")
+    try:
+        os.unlink(probe)
+    except OSError:
+        pass
+
+
+def transcript_dir(state):
+    """transcript 落盘目录（1.6.0：优先 workdir 之外的稳定目录）。
+
+    优先级：VIBE_TRANSCRIPT_DIR（显式指定则只用它，不可写即兜底——不静默改投默认
+    目录，以免掩盖配置错误；相对路径按 CWD 解析）
+          → 默认 ~/flowx-output/vibe-transcripts/（Studio 媒体白名单内，回放可直读）
+          → 兜底 <workdir>/.pi-vibe/transcripts/（上级目录不可写时，warn 后仍保证不失败）。"""
+    env_dir = os.environ.get("VIBE_TRANSCRIPT_DIR", "").strip()
+    candidates = []
+    if env_dir:
+        candidates.append(("VIBE_TRANSCRIPT_DIR", os.path.abspath(os.path.expanduser(env_dir))))
+    else:
+        candidates.append(("默认", os.path.abspath(os.path.expanduser(DEFAULT_TRANSCRIPT_DIR))))
+    for label, path in candidates:
+        try:
+            _writable_dir(path)
+            return path
+        except Exception as e:
+            log(f"⚠️ transcript 目录不可用（{label}: {path}）: {e}")
+    fallback = os.path.join(state.workdir, ".pi-vibe", "transcripts")
+    log(f"⚠️ transcript 回退到 workdir 内目录（worktree 回收会一并删除，回放可能失效）: {fallback}")
+    return fallback
+
+
+def transcript_file_name(state):
+    """transcript 文件名：<执行ID>-<节点ID>.json。
+
+    执行 ID 取 FLOWX_WORKFLOW_ID（flowx-studio 中为 exec-<ID>），手动运行回退 pi
+    会话 ID / 时间戳；节点 ID 取 FLOWX_NODE_ID（1.6.0 起必带——同一执行会有多个
+    本节点并行（exec 2151 有 6 个），只用执行 ID 会互相覆盖）。nodeId 缺失时退回
+    <执行ID>.json 并 warn。"""
+    exec_id = safe_name(os.environ.get("FLOWX_WORKFLOW_ID", "")
+                        or state.session_id
+                        or f"run-{int(time.time())}")
+    node_id = os.environ.get("FLOWX_NODE_ID", "").strip()
+    if not node_id:
+        log("⚠️ 无 FLOWX_NODE_ID，transcript 文件名退回 <执行ID>.json（同执行多节点会互相覆盖）")
+        return f"{exec_id}.json"
+    return f"{exec_id}-{safe_name(node_id, 'node')}.json"
+
+
 def transcript_file_path(state):
-    """transcript 落盘路径：<workdir>/.pi-vibe/transcripts/<执行ID或会话ID>.json。
-
-    名字优先用执行实例 ID（FLOWX_WORKFLOW_ID，flowx-studio 中为 exec-<ID>；
-    同一执行重跑覆盖旧文件，路径可预测、UI 提示可直接引用），手动运行无
-    执行 ID 时回退 pi 会话 ID，再不行用时间戳。"""
-    name = (os.environ.get("FLOWX_WORKFLOW_ID", "")
-            or state.session_id
-            or f"run-{int(time.time())}")
-    name = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:120] or "run"
-    return os.path.join(state.workdir, ".pi-vibe", "transcripts", f"{name}.json")
+    """transcript 落盘完整路径 = transcript_dir(state) / transcript_file_name(state)。"""
+    return os.path.join(transcript_dir(state), transcript_file_name(state))
 
 
-def write_transcript_file(state, transcript):
+def write_transcript_file(state, transcript, count=None):
     """方案 A（日志精简）：完整对话记录写文件而非进 outputs——引擎会把每个
     output 打一行进 execution logs，40 万字符级 transcript 实测撑爆日志工具。
     写盘失败只置空串并打 warn，绝不能让节点因此失败。"""
+    if count is None:
+        try:
+            count = len(json.loads(transcript))
+        except Exception:
+            count = -1
     try:
         path = transcript_file_path(state)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             f.write(transcript)
-        log(f"transcript 已落盘: {path}（{len(transcript)} 字符）")
+        log(f"transcript 落盘: {path}（{count} 条 / {len(transcript)} 字符）")
         return path
     except Exception as e:
         log(f"⚠️ transcript 落盘失败（不影响节点结果）: {e}")
@@ -667,9 +732,9 @@ def emit_outputs(state, status):
     while len(transcript) > OUT_CHARS and msgs:
         msgs = msgs[len(msgs) // 2:]
         transcript = json.dumps(msgs, ensure_ascii=False)
-    # 方案 A：同样的压缩 JSON 落盘到 .pi-vibe/transcripts/（已 gitignore），
+    # 方案 A：同样的压缩 JSON 落盘到 workdir 之外的稳定目录（1.6.0），
     # outputs 只带文件路径，执行日志不再出现 transcript 巨行
-    transcript_file = write_transcript_file(state, transcript)
+    transcript_file = write_transcript_file(state, transcript, count=len(msgs))
 
     fields = {
         "status": status,
