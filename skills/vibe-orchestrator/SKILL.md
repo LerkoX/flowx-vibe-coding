@@ -159,7 +159,7 @@ flowx-studio execution continue --id <E> --from <节点ID> --file snap.yaml --fo
   | 合并 | `合并① · 1.2.0 交付` | `Merge` |
 
 - 标题写「做什么」，不是只写角色；节点 ID（`Impl2`）只给引擎用，标题给人看。
-- 续跑/追加节点同样给标题；**只改标题不会重跑节点**（`name` 是快照配置，`execution continue --id <E> --file new.yaml --no-run` 只更新快照即可，实测 SUCCESS 节点改名通过）。
+- 续跑/追加节点同样给标题；**只改标题不会重跑节点**（`name` 是纯展示字段，`execution continue --id <E> --file new.yaml --no-run` 只更新快照即可；引擎 2026-12-01 起专门落库 Name，旧版会静默丢弃）。
 
 **B. 总节点数 > 10 → Graph 必须是 `flowchart` + `subgraph` 分组**
 
