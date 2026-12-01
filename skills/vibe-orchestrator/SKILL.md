@@ -116,11 +116,14 @@ git diff --stat 只看改动概览——验证也不亲自跑
 ```bash
 flowx-studio execution yaml --id <E> > snap.yaml   # 导出执行快照
 flowx-studio yaml add-node snap.yaml --id NewNode --ref pi-vibe-coding@1.2.0 \
+  --name '实施③ · 空态兜底' \
   --param 'task=...' --param 'workdir=...' --after LastDoneNode
 flowx-studio execution continue --id <E> --file snap.yaml --follow
 ```
 
 快照规则：已有节点保持原样；新节点写编写态（nodeRef+params 即可）；**success 节点任何修改都会被拒**；长 YAML 用 `yaml graph/nodes/get/add-edge/remove-edge` 局部操作，不要整份读入上下文。
+
+**`--name` 必给**（见 2.3）：不给时画布显示节点包默认名，同一张图十几块全是「Vibe Coding (pi)」。
 
 **终态边 `[*]`**（flowx-studio ≥ d15f03d6）：`yaml add-node --after X` 会自动处理终态——X 原有 `X --> [*]` 时重接为 `X --> New --> [*]`；X 无出边时补 `New --> [*]`；X 有其他真实出边时只加 `X --> New`（不动终态）。旧版 CLI 无此行为（残留旧终态边、新尾节点缺 `[*]` 边），升级前加的节点需手动 `yaml remove-edge/add-edge` 修正。无论新旧，**追加节点后都 `yaml graph` 看一眼**确认 `[*]` 的入边只挂在真正的末尾节点上。
 
@@ -134,6 +137,61 @@ flowx-studio execution continue --id <E> --from <节点ID> --file snap.yaml --fo
 ```
 
 `--from` 会把该节点+全部下游重置重跑，上游 SUCCESS 输出复用。pi-vibe-coding 每次运行都是**全新会话**（无续聊），重做天然是 fresh 上下文。
+
+### 2.3 画布可读性纪律：节点标题 + 大图分组（2026-12-01 用户要求，强制）
+
+画布是这套编排唯一的「人类视图」：一张图少则 5 块多则 20 块，**必须一眼看出每块在干什么、
+属于哪一批**。两条硬规矩，建图（`workflow create/update`）与追加（`add-node` + `continue --file`）
+一视同仁。
+
+**A. 每个节点都要有说明性 `name`（画布标题）**
+
+- 只在 YAML 里写 `name:`，不加 `--name`/不写 `name` 就退回节点包默认名（`Vibe Coding (pi)` / `Git Worktree` / `Git Merge`），整张图无法区分。
+- 格式：`角色 · 内容`，同角色多节点加批次号或①②③，例：
+
+  | 角色 | 好标题 | 烂标题 |
+  |---|---|---|
+  | 工作区 | `工作区① · 初始` / `工作区② · 1.4.0` | `Git Worktree` |
+  | 探查 | `探查 · UI 结构` / `探查 · 断点续传现状` | `Vibe Coding (pi)` |
+  | 实施 | `实施② · 日志精简+worktree 修复` | `Impl2` |
+  | 验证 | `验证① · 构建+单测` | `Verify2` |
+  | 检查点 | `检查点 · 批次①②` | `Ckpt` |
+  | 合并 | `合并① · 1.2.0 交付` | `Merge` |
+
+- 标题写「做什么」，不是只写角色；节点 ID（`Impl2`）只给引擎用，标题给人看。
+- 续跑/追加节点同样给标题；**只改标题不会重跑节点**（`name` 是快照配置，`execution continue --id <E> --file new.yaml --no-run` 只更新快照即可，实测 SUCCESS 节点改名通过）。
+
+**B. 总节点数 > 10 → Graph 必须是 `flowchart` + `subgraph` 分组**
+
+- `stateDiagram-v2` **不支持** subgraph，分组只能用 flowchart 图头（引擎与画布都已支持：`parseFlowchartEdges` 递归拍平组内边，DAG 语义不变）。
+- 按「批次/阶段」切组（探查 / 实施+验证+检查点 / 交付合并 …），每个节点都要落在某个组里；跨组边照常写。
+- 组 ID 用 **ASCII**（`G1`/`G2`…，mermaid-check 的 `\w+` 只认 ASCII），标题写中文：`subgraph G1["批次① 探查"]` … `end`。
+- `[*] --> X` 与 `X --> [*]` 照旧（flowchart 里引擎把 `[*]` 换成占位符，画布把它当起止伪节点）。
+- ⚠️ **`subgraph` 与 `end` 必须一一配对**：漏 `end` = mermaid 语法错 → 画布整图空白（前端虽有 toast，但仍是事故）。写完用下面一行自查：
+
+  ```bash
+  python3 -c "import yaml,sys;g=yaml.safe_load(open('snap.yaml'))['Graph'];print('subgraph',g.count('subgraph'),'end',sum(1 for l in g.split(chr(10)) if l.strip()=='end'))"
+  ```
+
+- `yaml graph snap.yaml` 看接线；后端校验只查图头 + 至少一条迁移，**不查 end 配对**，别指望它兜底。
+
+**C. 追加节点与分组共存**
+
+`yaml add-node` 把新接线追加在 Graph 末尾（组外）→ 新节点会显示成游离块。Graph 段通常只有几十行，
+**最省事的做法是整段重写**（`yaml graph` 导出 → 改 → 写回），在对应 subgraph 的 `end` 前插入新节点的边：
+
+```bash
+flowx-studio yaml graph snap.yaml > g.mmd   # 导出当前接线，手工把新节点放进目标组
+python3 - <<'PY'
+import re
+p, g = 'snap.yaml', open('g.mmd').read().rstrip('\n')
+body = '\n'.join('  ' + l for l in g.split('\n'))
+s = open(p).read()
+open(p, 'w').write(re.sub(r'(?ms)^Graph: \|\n.*?(?=^\S)', lambda m: 'Graph: |\n' + body + '\n', s))
+PY
+```
+
+改完照 B 的自查行确认 `subgraph`/`end` 配对，再 `execution continue --id <E> --file snap.yaml`。
 
 ## 3. 任务分解原则：并行优先（2026-11-29 用户要求）
 
@@ -167,16 +225,20 @@ worktree 已是默认形态（见 1），并行 = 图里放多个 WT 节点，�
 ```yaml
 Nodes:
   WT_A:
+    name: 工作区A · 模块甲
     config:
       nodeRef: git-worktree@1.2.0
       params: {repo: /path/to/repo}          # branch/path 留空自动唯一
   VibeA:
+    name: 实施A · 模块甲
     config:
       nodeRef: pi-vibe-coding@1.2.0
       params:
         task: "..."
         workdir: "{{ WT_A.path }}"            # 整值绑定
 ```
+
+（每个节点都要写 `name`；节点总数 > 10 时 Graph 换 `flowchart` + `subgraph`，见 2.3）
 
 **契约先行 + 扇出实施 + 汇合**的典型并行图（无依赖同层自动并发）：
 
@@ -247,20 +309,20 @@ Graph: |
     Impl --> [*]
 Nodes:
   WT:
-    name: 工作区
+    name: 工作区① · 初始
     config:
       nodeRef: git-worktree@1.2.0
       params:
         repo: /path/to/repo
   Ckpt:
-    name: 检查点
+    name: 检查点 · 开工基线
     config:
       nodeRef: git-worktree@1.2.0
       params:
         action: commit
         path: "{{ WT.path }}"
   Impl:
-    name: 实施
+    name: 实施① · <这次改什么>
     config:
       nodeRef: pi-vibe-coding@1.2.0
       params:
@@ -272,3 +334,49 @@ Nodes:
         workdir: "{{ WT.path }}"
         timeout: "7200"
 ```
+
+## 附：大图骨架（> 10 节点，flowchart + subgraph 分组）
+
+多批次长任务直接用这张结构，组按批次切、每个节点都有说明性标题：
+
+```yaml
+Name: vibe-<任务简名>-大图
+Graph: |
+  flowchart LR
+    [*] --> WT1
+    subgraph G1["批次① 探查"]
+      WT1 --> Probe1
+      WT1 --> Probe2
+    end
+    subgraph G2["批次① 实施 · 验证 · 检查点"]
+      Probe1 --> Impl1
+      Probe2 --> Impl1
+      Impl1 --> Verify1
+      Verify1 --> Ckpt1
+    end
+    subgraph G3["批次① 交付"]
+      Ckpt1 --> Merge1
+    end
+    subgraph G4["批次② 修复"]
+      Merge1 --> WT2
+      WT2 --> Impl2
+      Impl2 --> Verify2
+      Verify2 --> Merge2
+      Merge2 --> [*]
+    end
+Nodes:
+  WT1:  {name: 工作区① · 初始, config: {nodeRef: git-worktree@1.2.0, params: {repo: /path/to/repo}}}
+  Probe1: {name: 探查 · 现状与契约, config: {nodeRef: pi-vibe-coding@1.2.0, params: {...}}}
+  Probe2: {name: 探查 · 测试布局,   config: {nodeRef: pi-vibe-coding@1.2.0, params: {...}}}
+  Impl1: {name: 实施① · 按契约改造, config: {nodeRef: pi-vibe-coding@1.2.0, params: {...}}}
+  Verify1: {name: 验证① · 构建+单测, config: {nodeRef: pi-vibe-coding@1.2.0, params: {...}}}
+  Ckpt1: {name: 检查点 · 批次①,   config: {nodeRef: git-worktree@1.2.0, params: {action: commit, path: "{{ WT1.path }}"}}}
+  Merge1: {name: 合并① · 交付,     config: {nodeRef: git-merge@1.0.0, params: {...}}}
+  WT2:  {name: 工作区② · 修复,     config: {nodeRef: git-worktree@1.2.0, params: {repo: /path/to/repo}}}
+  Impl2: {name: 实施② · 修 bug,     config: {nodeRef: pi-vibe-coding@1.2.0, params: {...}}}
+  Verify2: {name: 验证② · 回归,     config: {nodeRef: pi-vibe-coding@1.2.0, params: {...}}}
+  Merge2: {name: 合并② · 最终交付, config: {nodeRef: git-merge@1.0.0, params: {...}}}
+```
+
+规则回顾（2.3）：组 ID 用 ASCII、标题写中文；`subgraph`/`end` 一一配对；
+新节点必须落进某个组（`yaml add-node` 追加到组外时要整段重写 Graph）。
