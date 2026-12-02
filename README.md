@@ -1,5 +1,7 @@
 # flowx-vibe-coding
 
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
+
 FlowX Studio 的 vibe coding 节点包与编排技能：在流水线中驱动本机 [pi](https://github.com/earendil-works/pi-mono) CLI 无人值守执行编码任务，画布上提供状态灯与实时对话回放；配套 `vibe-orchestrator` 技能让主 AI 做动态任务分配、工作流做实施。
 
 ## 节点列表
@@ -87,3 +89,11 @@ ln -s "$PWD/skills/vibe-orchestrator" ~/.pi/agent/skills/vibe-orchestrator
 - pi 以用户本机默认配置运行（含已安装的扩展、技能、MCP），模型可用 `model` 参数覆盖，工具范围可用 `tools`/`exclude_tools` 收敛。
 - 桥 token 会出现在节点执行日志中（Studio 内可见执行日志的用户即可读取状态），仅面向可信本地环境。
 - 并行多个 pi-vibe-coding 节点必须用 git-worktree 隔离工作区（共用同一工作树会互相干扰）。
+
+## Contributing
+
+欢迎提交 Pull Request。首次贡献请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)（含 CLA 签署说明）。
+
+## License
+
+本项目以 [GPL-3.0-or-later](LICENSE) 协议开源，商业许可见 [COMMERCIAL.md](COMMERCIAL.md)。
